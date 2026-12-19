@@ -12,7 +12,7 @@ import { ContextBuilder, NoteContent } from './context-builder';
 import { sameEmbeddingModel } from '../../domain/entities/chunk-embedding';
 import { ChunkSearchService } from './chunk-search-service';
 import { inSearchFolder, searchFolder } from '../../domain/utils/search-path';
-import { Candidate, previousTopic, queryTerms, selectCandidates } from './note-selection';
+import { Candidate, previousTopic, queryHints, selectCandidates } from './note-selection';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
 import { extractSectionContent } from './note-chunker';
 
@@ -83,13 +83,17 @@ export class ChatService {
   }
 
   async sendMessage(query: string, onToken?: StreamCallback): Promise<ChatMessage> {
-    const session = this.currentSession ?? await this.createSession();
     const settings = { ...this.settings.retrieval };
     const folder = searchFolder(settings.targetFolder);
+    if (this.vaultReader.hasFolder?.(folder) === false) {
+      throw new Error('Target folder not found. Choose an existing subfolder in Vault Chat settings.');
+    }
+    const session = this.currentSession ?? await this.createSession();
     const turns = this.settings.chat.maxHistoryTurns;
     const topic = previousTopic(query, session.messages, turns, folder);
     const searchText = topic ? topic.content.slice(0, 500) + '\n' + query : query;
-    const terms = queryTerms(topic?.content ?? query);
+    const hints = queryHints(topic?.content ?? query);
+    const { terms } = hints;
     const report: SearchReport = {
       folder, method: 'local', hybrid: !!settings.hybridSearch, followUp: !!topic,
       issues: [], references: [],
@@ -110,12 +114,13 @@ export class ChatService {
     }
 
     const vectors = await this.vectorCandidates(searchText, terms, settings, allowed, report);
+    if (report.method !== 'local') report.vectorCandidates = vectors.length;
     const limit = report.method === 'chunks' ? settings.topKChunks ?? 15 : settings.topK;
     let candidates = vectors;
     if (report.hybrid) {
       try {
         candidates = await selectCandidates(
-          this.vaultReader, allowed, terms, vectors, limit, settings.hybridAlpha ?? 0.7
+          this.vaultReader, allowed, hints, vectors, limit, settings.hybridAlpha ?? 0.7
         );
       } catch {
         report.issues.push('Metadata search failed');
@@ -146,8 +151,10 @@ export class ChatService {
       });
       notes.splice(0, notes.length, ...order.map(i => notes[i]));
     }
-    const pinned = (note: NoteContent) => note.reference?.via === 'title' || note.reference?.via === 'alias';
-    notes.sort((a, b) => Number(pinned(b)) - Number(pinned(a)));
+    const subject = candidates[0];
+    if (subject && subject.via !== 'note' && subject.via !== 'chunk') {
+      notes.sort((a, b) => Number(b.path === subject.notePath) - Number(a.path === subject.notePath));
+    }
 
     const provider = this.settings.ai.provider;
     const model = this.settings.ai.models[provider];

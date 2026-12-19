@@ -6,7 +6,7 @@ import {
 } from '../../core/domain/interfaces/i-retrieval-service';
 import { VaultEmbeddingsUnavailableError } from '../../core/domain/errors/ai-errors';
 import { allowsPath, EmbeddingPathPolicy } from '../embedding/path-policy';
-import { inSearchFolder } from '../../core/domain/utils/search-path';
+import { inSearchFolder, searchFolder } from '../../core/domain/utils/search-path';
 
 interface VaultEmbeddingsPlugin extends EmbeddingPathPolicy {
   isConfigured(): boolean;
@@ -57,6 +57,7 @@ export class VaultEmbeddingsRetriever implements IRetrievalService {
     query: string,
     options: RetrievalOptions
   ): Promise<SourceNote[]> {
+    const folder = searchFolder(options.targetFolder);
     const plugin = this.getPlugin();
     if (!plugin || !plugin.isConfigured()) {
       throw new VaultEmbeddingsUnavailableError();
@@ -64,13 +65,13 @@ export class VaultEmbeddingsRetriever implements IRetrievalService {
 
     // 0.3.3 ignores includeFolder. Filter before the local top K on either API.
     const results = await plugin.searchSimilar(query, {
-      includeFolder: options.targetFolder,
+      includeFolder: folder,
       limit: Number.MAX_SAFE_INTEGER,
       threshold: options.threshold,
     });
 
     return results
-      .filter(r => inSearchFolder(r.notePath, options.targetFolder) && this.isPathAllowed(r.notePath))
+      .filter(r => inSearchFolder(r.notePath, folder) && this.isPathAllowed(r.notePath))
       .slice(0, options.limit)
       .map((r) => ({
         notePath: r.notePath,

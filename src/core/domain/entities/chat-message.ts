@@ -16,6 +16,7 @@ export interface Reference {
 export interface SearchReport {
   folder: string;
   method: 'chunks' | 'notes' | 'local';
+  vectorCandidates?: number;
   hybrid: boolean;
   followUp: boolean;
   reranked?: boolean;
@@ -25,7 +26,12 @@ export interface SearchReport {
 
 export function searchSummary(report: SearchReport): string {
   const modes = { chunks: 'Chunk vectors', notes: 'Note vectors', local: 'Vector search unavailable' };
-  const parts = [report.folder, modes[report.method]];
+  const mode = report.vectorCandidates === 0 && report.method === 'notes'
+    ? 'Note vector search attempted' : modes[report.method];
+  const parts = [report.folder, mode];
+  if (report.vectorCandidates !== undefined) {
+    parts.push(report.vectorCandidates === 0 ? 'No vector candidates' : report.vectorCandidates + ' vector candidates');
+  }
   if (report.hybrid) parts.push('Title, alias and keyword search');
   if (report.reranked) parts.push('LLM reranking');
   if (report.followUp) parts.push('Follow-up');

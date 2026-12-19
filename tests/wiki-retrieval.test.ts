@@ -99,7 +99,7 @@ async function fixture(mode: 'legacy' | 'chunks' = 'legacy') {
   };
   vi.spyOn(plugin.aiService, 'generateText').mockImplementation(answer);
   vi.spyOn(plugin.aiService, 'streamText').mockImplementation(answer);
-  return { chat: plugin['chatService'], plugin, calls, api, adapter, storage, cachedRead, getFileCache, texts };
+  return { chat: plugin['chatService'], plugin, calls, api, adapter, storage, cachedRead, getFileCache, texts, files };
 }
 
 function displayed(messages: ChatMessage[]): string {
@@ -321,4 +321,112 @@ it('bounds one-hop exploration and favors links that name the topic over navigat
   expect(answer.search?.references.filter(r => r.via === 'link').map(r => r.path)).toEqual([manual, extra]);
   expect(cachedRead).toHaveBeenCalledTimes(4);
   expect(cachedRead.mock.calls.map(([file]) => file.path)).not.toContain(outside);
+});
+
+// No links or matching vectors. The only route to a topic is its metadata.
+async function crowdedFolder() {
+  const f = await fixture();
+  const add = (basename: string, body: string) => {
+    const path = folder + '/' + basename + '.md';
+    f.files.set(path, Object.assign(new TFile(), { path, basename, extension: 'md' }));
+    f.texts.set(path, body);
+    return path;
+  };
+  const decoys = Array.from({ length: 12 }, (_, i) => {
+    const title = 'Distractor ' + (i + 100);
+    return { notePath: add(title, 'irrelevant result'), title, similarity: 1 };
+  });
+  f.api.searchSimilar.mockResolvedValue(decoys);
+  const metadata = f.getFileCache.getMockImplementation()!;
+  f.getFileCache.mockImplementation(file => ({ ...metadata(file), links: [] }));
+  f.plugin.settings.retrieval.topK = 10;
+  return { ...f, add };
+}
+
+it.each([
+  'Duet이 뭐지?', 'Claude Duet의 사용법 알려줘', 'Duet을 쓸 때 비용이 궁금해',
+  '[[Claude Duet (anthropic-claude-duet)|듀엣]] 설명', 'Duet으로 팀 작업을 시작하려면?',
+])('recovers the current unindexed title from %s without link help', async query => {
+  const { chat, calls, api, add } = await crowdedFolder();
+  add('듀엣', 'wrong display label');
+  add('Claude Desktop', 'wrong sibling');
+  add('비용', 'wrong generic word');
+  const answer = await chat.sendMessage(query);
+  expect(answer.sources[0].notePath).toBe(duet);
+  expect(calls[0][1].content).toContain('CURRENT DUET');
+  expect(calls[0][1].content).not.toMatch(/wrong display label|LINK MATCH|RELATED DETAILS/);
+  expect(api.searchSimilar).toHaveBeenCalledOnce();
+});
+
+it('keeps a modified demonstrative follow-up but switches to explicit aliases, keywords and links', async () => {
+  const { chat, calls, api, add } = await crowdedFolder();
+  const tool = add('Cobalt', 'NEW TOOL');
+  await chat.sendMessage('Duet을 쓸 때 비용이 궁금해');
+  const follow = await chat.sendMessageStreaming('그 협업 기능은 어떻게 작동하지?', vi.fn());
+  expect(follow.search?.followUp).toBe(true);
+  expect(calls[1][1].content).toContain('CURRENT DUET');
+  expect(api.searchSimilar.mock.calls[1][0]).toContain('Duet');
+  for (const [query, via] of [['그럼 Orbit의 사용 조건은?', 'alias'], ['Duet 말고 Orbit은?', 'alias'], ['satellite로 무엇을 할 수 있어?', 'keyword']]) {
+    const reply = await chat.sendMessage(query);
+    expect(reply.search?.followUp).toBe(false);
+    expect(reply.sources[0].notePath).toBe(alias);
+    expect(reply.search?.references[0].via).toBe(via);
+    expect(calls[calls.length - 1][1].content).toContain('New subject');
+    expect(calls[calls.length - 1][1].content).not.toContain('CURRENT DUET');
+  }
+  const next = await chat.sendMessage('[[01_Wiki/Cobalt.md#Setup|Orbit]] 설정 방법');
+  expect(next.sources[0].notePath).toBe(tool);
+  const context = calls[calls.length - 1][1].content;
+  expect(context).toContain('NEW TOOL');
+  expect(context).not.toContain('New subject');
+});
+
+it.each([
+  ['AI의 도입 조건은?', 'AI', 'AIM'],
+  ['AI의 개념과 사례', 'AI', 'AI Assistant'],
+  ['봄이 왜 짧을까?', '봄', '봄날'],
+  ['F의 실적은?', 'F', 'FSLR'],
+  ['005930의 배당은?', '005930', '0059300'],
+  ['BRK.B의 가격은?', 'BRK.B', 'BRK.A'],
+  ['Model 12의 차이점은?', 'Model 12', 'Model 123'],
+  ['크레인으로 시작하려면?', '크레인', '크레인차'],
+])('distinguishes the whole name in %s from longer names and nearby identifiers', async (query, right, wrong) => {
+  const { chat, calls, add } = await crowdedFolder();
+  add(wrong, 'NEAR MISS');
+  const path = add(right, 'RIGHT SUBJECT');
+  const reply = await chat.sendMessage(query);
+  expect(reply.sources[0]?.notePath).toBe(path);
+  expect(calls[0][1].content).toContain('RIGHT SUBJECT');
+  expect(calls[0][1].content).not.toContain('NEAR MISS');
+});
+
+it('rejects invalid scope before session writes, index access, embedding, body reads or generation', async () => {
+  const { chat, calls, api, plugin, adapter, cachedRead, getFileCache } = await fixture('chunks');
+  for (const value of ['', '/', '  ', '/absolute', '01_Wiki//', 'missing', '01_Wiki/../other', '.', 'a//b', 'C:/wiki', 'a\\b', duet]) {
+    plugin.settings.retrieval.targetFolder = value;
+    await expect(chat.sendMessageStreaming('question', vi.fn())).rejects.toThrow(/target folder/i);
+  }
+  expect(chat.getCurrentSession()).toBeNull();
+  expect(adapter.read).not.toHaveBeenCalled();
+  expect(adapter.write).not.toHaveBeenCalled();
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  expect(api.searchSimilar).not.toHaveBeenCalled();
+  expect(cachedRead).not.toHaveBeenCalled();
+  expect(getFileCache).not.toHaveBeenCalled();
+  expect(calls).toEqual([]);
+});
+
+it.each(['01_Wiki', '01_Wiki/'])('shows zero vector candidates separately from local title evidence for %s', async target => {
+  const { chat, api, plugin, calls } = await crowdedFolder();
+  api.searchSimilar.mockResolvedValue([]);
+  plugin.settings.retrieval.targetFolder = target;
+  const answer = await chat.sendMessage(question);
+  expect(api.searchSimilar.mock.calls[0][1].includeFolder).toBe(folder);
+  expect(answer.search?.method).toBe('notes');
+  for (const text of [displayed([answer]), calls[0][0].content]) {
+    expect(text).toContain('Note vector search attempted');
+    expect(text).toContain('No vector candidates');
+    expect(text).toContain(duet + ' · title · included');
+  }
+  expect(calls[0][1].content).toContain('CURRENT DUET');
 });

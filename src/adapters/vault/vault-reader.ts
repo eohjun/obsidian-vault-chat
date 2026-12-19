@@ -9,6 +9,14 @@ function strings(value: unknown): string[] {
 export class VaultReader implements IVaultReader {
   constructor(private readonly app: App, private readonly canRead: (path: string) => boolean) {}
 
+  hasFolder(path: string): boolean {
+    const vault = this.app.vault;
+    if (vault.getFolderByPath) return !!vault.getFolderByPath(path);
+    // Obsidian before 1.5.7 lacks getFolderByPath.
+    const entry = vault.getAbstractFileByPath(path);
+    return entry ? 'children' in entry : vault.getMarkdownFiles().some(file => file.path.startsWith(path + '/'));
+  }
+
   async readNote(notePath: string): Promise<string | null> {
     if (!this.canRead(notePath)) return null;
     const file = this.app.vault.getAbstractFileByPath(notePath);

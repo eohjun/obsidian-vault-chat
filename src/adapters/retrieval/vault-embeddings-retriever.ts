@@ -5,14 +5,17 @@ import {
   RetrievalOptions,
 } from '../../core/domain/interfaces/i-retrieval-service';
 import { VaultEmbeddingsUnavailableError } from '../../core/domain/errors/ai-errors';
+import { allowsPath, EmbeddingPathPolicy } from '../embedding/path-policy';
+import { inSearchFolder } from '../../core/domain/utils/search-path';
 
-interface VaultEmbeddingsPlugin {
+interface VaultEmbeddingsPlugin extends EmbeddingPathPolicy {
   isConfigured(): boolean;
   searchSimilar(
     query: string,
     options?: {
       limit?: number;
       threshold?: number;
+      includeFolder?: string;
       excludeFolders?: string[];
     }
   ): Promise<
@@ -35,6 +38,16 @@ export class VaultEmbeddingsRetriever implements IRetrievalService {
     return plugin ?? null;
   }
 
+  hasPathPolicy(): boolean {
+    const plugin = this.getPlugin();
+    return !!(plugin?.settings || plugin?.isPathAllowed);
+  }
+
+  isPathAllowed(path: string): boolean {
+    const plugin = this.getPlugin();
+    return !!plugin && allowsPath(plugin, path);
+  }
+
   isAvailable(): boolean {
     const plugin = this.getPlugin();
     return plugin !== null && plugin.isConfigured();
@@ -49,15 +62,15 @@ export class VaultEmbeddingsRetriever implements IRetrievalService {
       throw new VaultEmbeddingsUnavailableError();
     }
 
-    // Vault Embeddings sorts all matches before slicing and has no include-folder option.
-    // Request that sorted list once so unrelated folders cannot consume the top K.
+    // 0.3.3 ignores includeFolder. Filter before the local top K on either API.
     const results = await plugin.searchSimilar(query, {
+      includeFolder: options.targetFolder,
       limit: Number.MAX_SAFE_INTEGER,
       threshold: options.threshold,
     });
 
     return results
-      .filter((r) => r.notePath.startsWith(options.targetFolder + '/'))
+      .filter(r => inSearchFolder(r.notePath, options.targetFolder) && this.isPathAllowed(r.notePath))
       .slice(0, options.limit)
       .map((r) => ({
         notePath: r.notePath,

@@ -1,4 +1,5 @@
 import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile } from 'obsidian';
+import { inSearchFolder, searchFolder } from './core/domain/utils/search-path';
 import { ProgressModal } from './ui/progress-modal';
 import { VaultChatSettings, mergeSettings, migrateSettings } from './settings';
 import { AIService } from './core/application/services/ai-service';
@@ -66,7 +67,10 @@ export default class VaultChatPlugin extends Plugin {
     this.retrievalService = new VaultEmbeddingsRetriever(this.app);
     const sessionRepository = new SessionRepository(this);
 
-    const vaultReader = new VaultReader(this.app);
+    const vaultReader = new VaultReader(this.app, path =>
+      inSearchFolder(path, searchFolder(this.settings.retrieval.targetFolder)) &&
+      this.retrievalService.isPathAllowed(path)
+    );
     const noteWriter = new NoteWriter(this.app);
 
     // 3. Chunk search services

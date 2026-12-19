@@ -1,5 +1,5 @@
 import { App, MarkdownRenderer, Component, setIcon } from 'obsidian';
-import { ChatMessage } from '../../core/domain/entities/chat-message';
+import { ChatMessage, referenceLabel, searchSummary } from '../../core/domain/entities/chat-message';
 
 export interface MessageActionCallbacks {
   onCopy: (content: string) => void;
@@ -168,6 +168,16 @@ export class MessageList {
       '',
       this.component
     );
+
+    if (message.search) {
+      const report = message.search;
+      const details = msgEl.createEl('details', { cls: 'vault-chat-references' });
+      details.createEl('summary', { text: searchSummary(report) });
+      const list = details.createEl('ul');
+      for (const ref of report.references) {
+        list.createEl('li', { text: referenceLabel(ref) });
+      }
+    }
 
     // Add action buttons for assistant messages only
     if (message.role === 'assistant' && this.options.actionCallbacks) {

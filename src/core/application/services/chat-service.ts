@@ -1,16 +1,19 @@
 import { estimatedCost, inputBudget } from '../../domain/constants/model-configs';
-import { ChatMessage, SourceNote, createChatMessage } from '../../domain/entities/chat-message';
+import { ChatMessage, Reference, SearchReport, SourceNote, createChatMessage } from '../../domain/entities/chat-message';
 import { ChatSession, createChatSession } from '../../domain/entities/chat-session';
 import { IVaultReader } from '../../domain/interfaces/i-vault-reader';
 import { IRetrievalService } from '../../domain/interfaces/i-retrieval-service';
 import { ISessionRepository } from '../../domain/interfaces/i-session-repository';
-import type { EmbeddingProviderInfo, IEmbeddingGateway } from '../../domain/interfaces/i-embedding-gateway';
+import type { IEmbeddingGateway } from '../../domain/interfaces/i-embedding-gateway';
 import type { StreamCallback } from '../../domain/interfaces/i-ai-provider';
 import { AIService } from './ai-service';
 import { RerankService } from './rerank-service';
 import { ContextBuilder, NoteContent } from './context-builder';
 import { sameEmbeddingModel } from '../../domain/entities/chunk-embedding';
 import { ChunkSearchService } from './chunk-search-service';
+import { inSearchFolder, searchFolder } from '../../domain/utils/search-path';
+import { Candidate, previousTopic, queryTerms, selectCandidates } from './note-selection';
+import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
 import { extractSectionContent } from './note-chunker';
 
 export interface ChatServiceConfig {
@@ -75,219 +78,201 @@ export class ChatService {
     return this.sessionRepository.list();
   }
 
-  async sendMessage(query: string): Promise<ChatMessage> {
-    if (!this.currentSession) {
-      await this.createSession();
-    }
-
-    // 1. Add user message
-    const userMessage = createChatMessage('user', query);
-    this.currentSession!.messages.push(userMessage);
-
-    // Update session title from first question
-    if (this.currentSession!.messages.length === 1) {
-      this.currentSession!.title = query.slice(0, 50) + (query.length > 50 ? '...' : '');
-    }
-
-    // 2. Search relevant notes (chunk or note-level)
-    const { sources, noteContents } = await this.retrieve(query);
-
-    // 3. Build LLM context (auto-detects chunk mode via sectionHeading)
-    const provider = this.settings.ai.provider;
-    const currentModel = this.settings.ai.models[provider];
-    const contextWindow = inputBudget(provider, currentModel);
-    const contextBuilder = new ContextBuilder(contextWindow);
-
-    const { messages: llmMessages } = contextBuilder.build(
-      query,
-      noteContents,
-      this.currentSession!.messages.slice(0, -1),
-      this.settings.chat.maxHistoryTurns
-    );
-
-    // 4. Generate response
-    const response = await this.aiService.generateText(llmMessages);
-
-    // 5. Create assistant message
-    const assistantMessage = createChatMessage(
-      'assistant',
-      response.success ? response.text : `Error: ${response.error}`,
-      sources
-    );
-
-    assistantMessage.estimatedCostUSD = estimatedCost(
-      provider, currentModel, response.usage.inputTokens, response.usage.outputTokens
-    );
-    this.currentSession!.messages.push(assistantMessage);
-
-    // 6. Save session
-    await this.sessionRepository.save(this.currentSession!);
-
-    return assistantMessage;
+  sendMessageStreaming(query: string, onToken: StreamCallback): Promise<ChatMessage> {
+    return this.sendMessage(query, onToken);
   }
 
-  /**
-   * Send a message with streaming response.
-   * onToken is called for each received token chunk.
-   * Returns the final assistant message after stream completes.
-   */
-  async sendMessageStreaming(
-    query: string,
-    onToken: StreamCallback
-  ): Promise<ChatMessage> {
-    if (!this.currentSession) {
-      await this.createSession();
-    }
-
-    const userMessage = createChatMessage('user', query);
-    this.currentSession!.messages.push(userMessage);
-
-    if (this.currentSession!.messages.length === 1) {
-      this.currentSession!.title = query.slice(0, 50) + (query.length > 50 ? '...' : '');
-    }
-
-    // Search (same logic as sendMessage)
-    const { sources, noteContents } = await this.retrieve(query);
-
-    // Build context
-    const provider = this.settings.ai.provider;
-    const currentModel = this.settings.ai.models[provider];
-    const contextWindow = inputBudget(provider, currentModel);
-    const contextBuilder = new ContextBuilder(contextWindow);
-
-    const { messages: llmMessages } = contextBuilder.build(
-      query,
-      noteContents,
-      this.currentSession!.messages.slice(0, -1),
-      this.settings.chat.maxHistoryTurns
-    );
-
-    // Stream response
-    const response = await this.aiService.streamText(llmMessages, onToken);
-
-    const assistantMessage = createChatMessage(
-      'assistant',
-      response.success ? response.text : `Error: ${response.error}`,
-      sources
-    );
-
-    assistantMessage.estimatedCostUSD = estimatedCost(
-      provider, currentModel, response.usage.inputTokens, response.usage.outputTokens
-    );
-    this.currentSession!.messages.push(assistantMessage);
-    await this.sessionRepository.save(this.currentSession!);
-
-    return assistantMessage;
-  }
-
-  private async retrieve(query: string): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
-    const { chunkSearch, topK, similarityThreshold, targetFolder } = this.settings.retrieval;
-    if (chunkSearch && this.chunkSearchService && this.embeddingGateway?.isAvailable()) {
-      const info = this.embeddingGateway.getProviderInfo();
-      const model = info && { ...info };
-      if (model && await this.chunkSearchService.canSearchChunks(model, targetFolder)) {
-        return this.searchByChunks(query, model);
-      }
-      this.onNoteFallback?.();
-      this.onNoteFallback = undefined;
-    }
-    const sources = await this.retrievalService.search(query, {
-      limit: topK, threshold: similarityThreshold, targetFolder,
-    });
-    return { sources, noteContents: await this.readNoteContents(sources) };
-  }
-
-  private async searchByChunks(
-    query: string,
-    model: EmbeddingProviderInfo
-  ): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
-    const gateway = this.embeddingGateway!;
-    const checkModel = () => {
-      if (!sameEmbeddingModel(gateway.getProviderInfo(), model)) throw new Error('Embedding model changed');
+  async sendMessage(query: string, onToken?: StreamCallback): Promise<ChatMessage> {
+    const session = this.currentSession ?? await this.createSession();
+    const settings = { ...this.settings.retrieval };
+    const folder = searchFolder(settings.targetFolder);
+    const turns = this.settings.chat.maxHistoryTurns;
+    const topic = previousTopic(query, session.messages, turns, folder);
+    const searchText = topic ? topic.content.slice(0, 500) + '\n' + query : query;
+    const terms = queryTerms(topic?.content ?? query);
+    const report: SearchReport = {
+      folder, method: 'local', hybrid: !!settings.hybridSearch, followUp: !!topic,
+      issues: [], references: [],
     };
-    checkModel();
-    const queryVector = await gateway.embedText(query);
-    checkModel();
-
-    const hybridEnabled = this.settings.retrieval.hybridSearch ?? false;
-
-    const chunkResults = await this.chunkSearchService!.search(queryVector, {
-      model,
-      limit: this.settings.retrieval.topKChunks ?? 15,
-      threshold: this.settings.retrieval.similarityThreshold,
-      targetFolder: this.settings.retrieval.targetFolder,
-      hybridSearch: hybridEnabled,
-      hybridAlpha: this.settings.retrieval.hybridAlpha,
-      queryText: hybridEnabled ? query : undefined,
-    });
-
-    // Read note contents and extract section content
-    const sources: SourceNote[] = [];
-    const noteContents: NoteContent[] = [];
-
-    const notes = new Map<string, string | null>();
-    for (const result of chunkResults) {
-      if (!notes.has(result.notePath)) {
-        notes.set(result.notePath, await this.vaultReader.readNote(result.notePath));
+    const allowed = (path: string) => settings.targetFolder === this.settings.retrieval.targetFolder &&
+      inSearchFolder(path, folder) &&
+      (this.retrievalService.isPathAllowed?.(path) ?? true);
+    const ensureScope = () => {
+      if (settings.targetFolder !== this.settings.retrieval.targetFolder ||
+          report.references.some(ref => !allowed(ref.path))) {
+        throw new Error('Search scope changed. Please ask again.');
       }
-      const fullContent = notes.get(result.notePath);
-      if (fullContent) {
-        const sectionContent = extractSectionContent(
-          fullContent,
-          result.sectionHeading
+    };
+
+    session.messages.push(createChatMessage('user', query));
+    if (session.messages.length === 1) {
+      session.title = query.slice(0, 50) + (query.length > 50 ? '...' : '');
+    }
+
+    const vectors = await this.vectorCandidates(searchText, terms, settings, allowed, report);
+    const limit = report.method === 'chunks' ? settings.topKChunks ?? 15 : settings.topK;
+    let candidates = vectors;
+    if (report.hybrid) {
+      try {
+        candidates = await selectCandidates(
+          this.vaultReader, allowed, terms, vectors, limit, settings.hybridAlpha ?? 0.7
         );
-        sources.push({
-          notePath: result.notePath,
-          title: result.noteTitle,
-          similarity: result.similarity,
-          sectionHeading: result.sectionHeading,
-        });
-        noteContents.push({
-          title: result.noteTitle,
-          path: result.notePath,
-          content: sectionContent ?? fullContent,
-          similarity: result.similarity,
-          sectionHeading: result.sectionHeading,
-          chunkId: result.chunkId,
-        });
+      } catch {
+        report.issues.push('Metadata search failed');
       }
     }
 
-    // LLM reranking (optional)
-    if (this.settings.retrieval.rerank && noteContents.length > 1) {
-      const candidates = noteContents.map((nc, i) => ({
-        index: i,
-        title: nc.title,
-        sectionHeading: nc.sectionHeading || '',
-        content: nc.content,
+    const notes = await this.readCandidates(candidates, allowed, report, terms);
+    // Score only the selected, freshly read excerpts. Never read the vault for BM25.
+    if (report.hybrid && report.method === 'notes' && terms.length && notes.length > 1) {
+      const alpha = settings.hybridAlpha ?? 0.7;
+      const index = buildBM25Index(notes.map(n => n.content.slice(0, 12000)));
+      const scores = scoreAllBM25(terms.join(' '), index);
+      const ranked = notes.map((note, i) => ({
+        note, score: alpha * note.similarity + (1 - alpha) * scores[i],
       }));
-
-      const rerankedOrder = await this.rerankService.rerank(query, candidates);
-
-      const rerankedSources = rerankedOrder.map((i) => sources[i]);
-      const rerankedContents = rerankedOrder.map((i) => noteContents[i]);
-
-      return { sources: rerankedSources, noteContents: rerankedContents };
+      ranked.sort((a, b) => b.score - a.score);
+      notes.splice(0, notes.length, ...ranked.map(r => r.note));
     }
+    ensureScope();
+    // Rerank only on the existing opt-in chunk path. Keep direct matches first.
+    if (settings.rerank && report.method === 'chunks' && vectors.length > 1 && notes.length > 1) {
+      report.reranked = true;
+      const order = await this.rerankService.rerank(searchText, notes.map((note, index) => ({
+        index, title: note.title, sectionHeading: note.sectionHeading ?? '', content: note.content,
+      })), () => {
+        report.reranked = false;
+        report.issues.push('Reranking failed');
+      });
+      notes.splice(0, notes.length, ...order.map(i => notes[i]));
+    }
+    const pinned = (note: NoteContent) => note.reference?.via === 'title' || note.reference?.via === 'alias';
+    notes.sort((a, b) => Number(pinned(b)) - Number(pinned(a)));
 
-    return { sources, noteContents };
+    const provider = this.settings.ai.provider;
+    const model = this.settings.ai.models[provider];
+    const builder = new ContextBuilder(inputBudget(provider, model));
+    const { messages } = builder.build(query, notes, topic ? [topic] : [], turns, report);
+    ensureScope();
+    const response = onToken
+      ? await this.aiService.streamText(messages, onToken)
+      : await this.aiService.generateText(messages);
+
+    const sources: SourceNote[] = notes
+      .filter(note => note.reference?.status === 'included' || note.reference?.status === 'partial')
+      .map(note => ({
+        notePath: note.path, title: note.title, similarity: note.similarity,
+        ...(note.sectionHeading ? { sectionHeading: note.sectionHeading } : {}),
+      }));
+    const answer = createChatMessage('assistant', response.success ? response.text : 'Error: ' + response.error, sources);
+    answer.search = report;
+    answer.estimatedCostUSD = estimatedCost(provider, model, response.usage.inputTokens, response.usage.outputTokens);
+    session.messages.push(answer);
+    await this.sessionRepository.save(session);
+    return answer;
   }
 
-  private async readNoteContents(sources: SourceNote[]): Promise<NoteContent[]> {
-    const contents: NoteContent[] = [];
-
-    for (const source of sources) {
-      const content = await this.vaultReader.readNote(source.notePath);
-      if (content !== null) {
-        contents.push({
-          title: source.title,
-          path: source.notePath,
-          content,
-          similarity: source.similarity,
-        });
+  private async vectorCandidates(
+    query: string, terms: string[], settings: ChatServiceConfig['retrieval'],
+    allowed: (path: string) => boolean, report: SearchReport
+  ): Promise<Candidate[]> {
+    const gateway = this.embeddingGateway;
+    if (settings.chunkSearch && this.chunkSearchService && gateway?.isAvailable()) {
+      let sent = false;
+      try {
+        const info = gateway.getProviderInfo();
+        const model = info && { ...info };
+        const reason = model
+          ? await this.chunkSearchService.fallbackReason(model, allowed)
+          : 'embedding model unavailable';
+        if (model && !reason) {
+          if (!sameEmbeddingModel(gateway.getProviderInfo(), model)) throw new Error('Model changed');
+          sent = true;
+          const vector = await gateway.embedText(query);
+          if (!sameEmbeddingModel(gateway.getProviderInfo(), model)) throw new Error('Model changed');
+          const chunks = await this.chunkSearchService.search(vector, {
+            model, allowed, targetFolder: report.folder, limit: settings.topKChunks ?? 15,
+            threshold: settings.similarityThreshold, hybridSearch: report.hybrid,
+            hybridAlpha: settings.hybridAlpha, queryText: terms.join(' ') || query,
+          });
+          report.method = 'chunks';
+          return chunks.filter(c => allowed(c.notePath)).map(c => ({
+            via: 'chunk', notePath: c.notePath, title: c.noteTitle,
+            sectionHeading: c.sectionHeading, similarity: c.similarity,
+          }));
+        }
+        report.issues.push('No compatible chunks (' + reason + ')');
+        this.onNoteFallback?.();
+        this.onNoteFallback = undefined;
+      } catch {
+        report.issues.push('Chunk search failed');
+        if (sent) return [];
       }
     }
+    try {
+      const results = await this.retrievalService.search(query, {
+        limit: settings.topK, threshold: settings.similarityThreshold, targetFolder: report.folder,
+      });
+      report.method = 'notes';
+      return results.filter(r => allowed(r.notePath)).map(r => ({ ...r, via: 'note' }));
+    } catch {
+      report.issues.push('Note search failed');
+      return [];
+    }
+  }
 
+  private async readCandidates(
+    candidates: Candidate[], allowed: (path: string) => boolean, report: SearchReport, terms: string[]
+  ): Promise<NoteContent[]> {
+    const contents: NoteContent[] = [];
+    const cache = new Map<string, string | null>();
+    const read = async (candidate: Candidate) => {
+      const { notePath: path, title, similarity, via } = candidate;
+      let { sectionHeading } = candidate;
+      if (!allowed(path)) return;
+      if (!cache.has(path)) {
+        const text = await this.vaultReader.readNote(path).catch(() => null);
+        cache.set(path, text);
+      }
+      const body = cache.get(path);
+      if (!allowed(path)) return;
+      const reference: Reference = { path, sectionHeading, via, status: 'omitted' };
+      if (!body?.trim()) {
+        report.references.push({ ...reference, status: 'unreadable' });
+        return;
+      }
+      const section = sectionHeading ? extractSectionContent(body, sectionHeading) : null;
+      if (sectionHeading && !section) {
+        // An indexed heading may have been renamed. Cite the current note only once.
+        if (contents.some(n => n.path === path && !n.sectionHeading)) return;
+        sectionHeading = undefined;
+        reference.sectionHeading = undefined;
+        if (!report.issues.includes('Using current note for missing section')) {
+          report.issues.push('Using current note for missing section');
+        }
+      }
+      report.references.push(reference);
+      contents.push({ path, title, similarity, sectionHeading, content: section || body, reference });
+    };
+    for (const candidate of candidates) await read(candidate);
+
+    // One hop from the best readable match. Never fetch bodies to discover links.
+    const root = contents[0];
+    if (report.hybrid && root && this.vaultReader.linkedNotes) {
+      try {
+        const links = this.vaultReader.linkedNotes(root.path, allowed)
+          .filter(link => allowed(link.path) && !cache.has(link.path))
+          .map(link => ({
+            link, matches: terms.filter(term => link.basename.toLowerCase().includes(term)).length,
+          }))
+          .sort((a, b) => b.matches - a.matches);
+        for (const { link } of links.slice(0, 2)) {
+          await read({ notePath: link.path, title: link.basename, via: 'link', similarity: 0 });
+        }
+      } catch {
+        report.issues.push('Link lookup failed');
+      }
+    }
     return contents;
   }
 }

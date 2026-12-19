@@ -47,12 +47,12 @@ export class ChatView extends ItemView {
     container.empty();
     container.addClass('vault-chat-container');
 
-    if (!this.retrievalService.isAvailable()) {
+    if (!this.retrievalService.isAvailable() && !this.retrievalService.hasPathPolicy?.()) {
       this.renderUnavailableState(container as HTMLElement);
       // Re-check every 5 seconds in case the user enables Vault Embeddings after opening
       this.registerInterval(
         window.setInterval(() => {
-          if (this.retrievalService.isAvailable()) {
+          if (this.retrievalService.isAvailable() || this.retrievalService.hasPathPolicy?.()) {
             this.onOpen();
           }
         }, 5000)
@@ -156,7 +156,7 @@ export class ChatView extends ItemView {
     const msgEl = container.createEl('div', { cls: 'vault-chat-unavailable' });
     msgEl.createEl('h3', { text: 'Vault Embeddings Required' });
     msgEl.createEl('p', {
-      text: 'Vault Chat requires the Vault Embeddings plugin to search your notes. Please install and configure it, then generate embeddings for your vault.',
+      text: 'Enable Vault Embeddings so Vault Chat can check which paths may be searched.',
     });
   }
 

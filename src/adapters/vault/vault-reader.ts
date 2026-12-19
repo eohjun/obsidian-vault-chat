@@ -1,18 +1,58 @@
 import { App, TFile } from 'obsidian';
-import { IVaultReader } from '../../core/domain/interfaces/i-vault-reader';
+import type { IVaultReader, NoteFile, NoteMetadata } from '../../core/domain/interfaces/i-vault-reader';
+
+function strings(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((entry): entry is string => typeof entry === 'string');
+  return typeof value === 'string' ? [value] : [];
+}
 
 export class VaultReader implements IVaultReader {
-  constructor(private readonly app: App) {}
+  constructor(private readonly app: App, private readonly canRead: (path: string) => boolean) {}
 
   async readNote(notePath: string): Promise<string | null> {
+    if (!this.canRead(notePath)) return null;
     const file = this.app.vault.getAbstractFileByPath(notePath);
-    if (file instanceof TFile) {
-      try {
-        return await this.app.vault.cachedRead(file);
-      } catch {
-        return null;
+    if (!(file instanceof TFile) || file.path !== notePath) return null;
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      return file.path === notePath && this.canRead(notePath) ? content : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async *metadata(allowed: (path: string) => boolean): AsyncIterable<NoteMetadata> {
+    let scanned = 0;
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (++scanned % 256 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      if (!allowed(file.path)) continue;
+      const cache = this.app.metadataCache?.getFileCache(file);
+      const fields = cache?.frontmatter;
+      yield {
+        path: file.path, basename: file.basename,
+        aliases: [...strings(fields?.title), ...strings(fields?.aliases), ...strings(fields?.alias)],
+        keywords: [
+          ...strings(fields?.keywords), ...strings(fields?.keyword), ...strings(fields?.tags),
+          ...(cache?.tags ?? []).map(tag => tag.tag),
+          ...(cache?.headings ?? []).map(heading => heading.heading),
+        ],
+      };
+    }
+  }
+
+  linkedNotes(path: string, allowed: (path: string) => boolean): NoteFile[] {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || file.path !== path || !allowed(path)) return [];
+    const cache = this.app.metadataCache?.getFileCache(file);
+    const matches = new Map<string, NoteFile>();
+    for (const link of (cache?.links ?? []).slice(0, 32)) {
+      const target = link.link.split('#')[0];
+      if (!target) continue;
+      const dest = this.app.metadataCache.getFirstLinkpathDest(target, path);
+      if (dest && dest.path !== path && allowed(dest.path)) {
+        matches.set(dest.path, { path: dest.path, basename: dest.basename });
       }
     }
-    return null;
+    return [...matches.values()];
   }
 }

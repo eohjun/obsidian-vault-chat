@@ -306,3 +306,20 @@
 .vault-chat-unavailable h3 {
   margin-bottom: 8px;
 }
+
+.vault-chat-references {
+  margin-top: var(--size-4-2);
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.vault-chat-references summary {
+  cursor: pointer;
+  color: var(--text-normal);
+}
+
+.vault-chat-references ul {
+  margin: var(--size-4-1) 0;
+  padding-inline-start: var(--size-4-5);
+}

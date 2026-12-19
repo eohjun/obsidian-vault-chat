@@ -5,7 +5,42 @@ export interface SourceNote {
   sectionHeading?: string;
 }
 
+export type MatchKind = 'note' | 'chunk' | 'title' | 'alias' | 'keyword' | 'link';
+export interface Reference {
+  path: string;
+  sectionHeading?: string;
+  via: MatchKind;
+  status: 'included' | 'partial' | 'omitted' | 'unreadable';
+}
+
+export interface SearchReport {
+  folder: string;
+  method: 'chunks' | 'notes' | 'local';
+  hybrid: boolean;
+  followUp: boolean;
+  reranked?: boolean;
+  issues: string[];
+  references: Reference[];
+}
+
+export function searchSummary(report: SearchReport): string {
+  const modes = { chunks: 'Chunk vectors', notes: 'Note vectors', local: 'Vector search unavailable' };
+  const parts = [report.folder, modes[report.method]];
+  if (report.hybrid) parts.push('Title, alias and keyword search');
+  if (report.reranked) parts.push('LLM reranking');
+  if (report.followUp) parts.push('Follow-up');
+  if (!report.references.some(r => r.status === 'included' || r.status === 'partial')) {
+    parts.push('No usable references');
+  }
+  return [...parts, ...report.issues].join(' · ');
+}
+
+export function referenceLabel(ref: Reference): string {
+  return [ref.path + (ref.sectionHeading ? '#' + ref.sectionHeading : ''), ref.via, ref.status].join(' · ');
+}
+
 export interface ChatMessage {
+  search?: SearchReport;
   id: string;
   role: 'user' | 'assistant';
   content: string;

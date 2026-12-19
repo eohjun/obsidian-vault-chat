@@ -9,4 +9,6 @@ export interface RetrievalOptions {
 export interface IRetrievalService {
   search(query: string, options: RetrievalOptions): Promise<SourceNote[]>;
   isAvailable(): boolean;
+  isPathAllowed?(path: string): boolean;
+  hasPathPolicy?(): boolean;
 }

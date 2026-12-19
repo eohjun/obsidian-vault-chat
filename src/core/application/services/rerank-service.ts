@@ -24,7 +24,8 @@ export class RerankService {
    */
   async rerank(
     query: string,
-    candidates: RerankCandidate[]
+    candidates: RerankCandidate[],
+    onFailure?: () => void
   ): Promise<number[]> {
     if (candidates.length <= 1) {
       return candidates.map((c) => c.index);
@@ -49,6 +50,7 @@ export class RerankService {
     try {
       const response = await this.aiService.generateText(messages);
       if (!response.success) {
+        onFailure?.();
         return candidates.map((c) => c.index);
       }
 
@@ -60,6 +62,7 @@ export class RerankService {
         .filter((n) => !isNaN(n) && n >= 1 && n <= candidates.length);
 
       if (numbers.length === 0) {
+        onFailure?.();
         return candidates.map((c) => c.index);
       }
 
@@ -84,6 +87,7 @@ export class RerankService {
 
       return reordered;
     } catch {
+      onFailure?.();
       // Fallback to original order on any error
       return candidates.map((c) => c.index);
     }

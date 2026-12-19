@@ -3,6 +3,13 @@ export interface NoteFile {
   basename: string;
 }
 
+export interface NoteMetadata extends NoteFile {
+  aliases: string[];
+  keywords: string[];
+}
+
 export interface IVaultReader {
   readNote(notePath: string): Promise<string | null>;
+  metadata?(allowed: (path: string) => boolean): AsyncIterable<NoteMetadata>;
+  linkedNotes?(path: string, allowed: (path: string) => boolean): NoteFile[];
 }

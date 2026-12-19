@@ -339,7 +339,7 @@ it('keeps legacy 3072-dimension chat usable via note search without reading or r
   const first = await chat.sendMessage('first');
   const second = await chat.sendMessageStreaming('second', vi.fn());
   expect(api.searchSimilar.mock.calls).toEqual(['first', 'second'].map(query => [
-    query, { limit: Number.MAX_SAFE_INTEGER, threshold: 0.3 },
+    query, { limit: Number.MAX_SAFE_INTEGER, threshold: 0.3, includeFolder: 'Notes' },
   ]));
   for (const message of [first, second]) {
     expect(message.sources).toEqual([{ notePath: b, title: 'B', similarity: 0.9 }]);

@@ -1,13 +1,13 @@
-import { App, normalizePath } from 'obsidian';
+import { App } from 'obsidian';
+import { allowsPath, EmbeddingPathPolicy } from './path-policy';
 import type {
   IEmbeddingGateway,
   EmbeddingProviderInfo,
 } from '../../core/domain/interfaces/i-embedding-gateway';
 
-interface VaultEmbeddingsPluginAPI {
+interface VaultEmbeddingsPluginAPI extends EmbeddingPathPolicy {
   // Vault Embeddings 0.3.3 exposes its runtime pause flag on the plugin instance.
   autoPaused?: boolean;
-  settings?: { autoEmbed?: boolean; excludedFolders?: string[] };
   isConfigured(): boolean;
   embedQuery(text: string): Promise<number[]>;
   getProviderInfo(): { provider: string; model: string; dimensions: number } | null;
@@ -33,11 +33,8 @@ export class VaultEmbeddingsGateway implements IEmbeddingGateway {
   }
 
   isExcluded(path: string): boolean {
-    const normalized = normalizePath(path);
-    return this.getPlugin()?.settings?.excludedFolders?.some(folder => {
-      const excluded = normalizePath(folder);
-      return normalized === excluded || normalized.startsWith(excluded + '/');
-    }) ?? false;
+    const plugin = this.getPlugin();
+    return !plugin || !allowsPath(plugin, path);
   }
 
   async embedText(text: string, notePath?: string): Promise<number[]> {

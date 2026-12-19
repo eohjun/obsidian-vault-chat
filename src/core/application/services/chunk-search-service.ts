@@ -19,6 +19,7 @@ export interface ChunkSearchOptions {
   threshold: number;
   targetFolder?: string;
   excludeFolders?: string[];
+  allowed?: (path: string) => boolean;
   /** Enable hybrid search (vector + BM25). Requires chunks to have content field. */
   hybridSearch?: boolean;
   /** Weight for vector similarity in hybrid mode (0-1). Default: 0.7 */
@@ -30,12 +31,14 @@ export interface ChunkSearchOptions {
 export class ChunkSearchService {
   constructor(private readonly chunkRepository: IChunkRepository) {}
 
-  async canSearchChunks(model: EmbeddingProviderInfo, targetFolder: string): Promise<boolean> {
+  async fallbackReason(model: EmbeddingProviderInfo, allowed: (path: string) => boolean): Promise<string | null> {
     const index = await this.chunkRepository.getIndex();
     // Choose a single retrieval path before paying for a query embedding.
-    return sameEmbeddingModel(index, model) && Object.values(index.notes).some(entry =>
-      entry.chunkIds.length > 0 && entry.path.startsWith(targetFolder + '/')
-    );
+    if (!Object.values(index.notes).some(entry => entry.chunkIds.length > 0 && allowed(entry.path))) {
+      return 'no indexed sections in scope';
+    }
+    if (!index.model || !index.provider) return 'unknown legacy model';
+    return sameEmbeddingModel(index, model) ? null : 'embedding model or dimensions changed';
   }
 
   async search(
@@ -44,6 +47,7 @@ export class ChunkSearchService {
   ): Promise<ChunkSearchResult[]> {
     if (queryVector.length !== options.model.dimensions) throw new Error('Invalid query dimensions');
     const includePath = (path: string) =>
+      (!options.allowed || options.allowed(path)) &&
       (options.targetFolder === undefined || path.startsWith(options.targetFolder + '/')) &&
       !options.excludeFolders?.some(folder => path.startsWith(folder + '/'));
     const allChunks = await this.chunkRepository.findAll(options.model, includePath);

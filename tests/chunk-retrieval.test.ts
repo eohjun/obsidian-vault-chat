@@ -57,7 +57,7 @@ it('reads each source note once per chat turn while retaining both sections', as
   const { service } = fixture();
   const settings = mergeSettings(null);
   Object.assign(settings.retrieval, { targetFolder: 'Notes/sub', chunkSearch: true });
-  const reader = { readNote: vi.fn(async () => 'content') };
+  const reader = { readNote: vi.fn(async () => '## first\nOne\n## second\nTwo') };
   const chat = new ChatService(
     reader,
     { generateText: async () => ({ success: true, text: 'answer', usage: { inputTokens: 1000, outputTokens: 200 } }) } as never,

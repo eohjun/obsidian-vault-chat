@@ -194,6 +194,39 @@ export class VaultChatSettingTab extends PluginSettingTab {
           })
       );
 
+    new Setting(containerEl)
+      .setName('Hybrid Search')
+      .setDesc(
+        'Combine vectors with titles, aliases, keywords and linked notes. BM25 ranks indexed chunks or the selected note excerpts.'
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.retrieval.hybridSearch)
+          .onChange(async (value) => {
+            this.plugin.settings.retrieval.hybridSearch = value;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+      );
+
+    if (this.plugin.settings.retrieval.hybridSearch) {
+      new Setting(containerEl)
+        .setName('Vector Weight (α)')
+        .setDesc(
+          'Balance between vector similarity (1.0) and keyword matching (0.0). Default: 0.7'
+        )
+        .addSlider((slider) =>
+          slider
+            .setLimits(0.1, 0.9, 0.1)
+            .setValue(this.plugin.settings.retrieval.hybridAlpha)
+            .setDynamicTooltip()
+            .onChange(async (value) => {
+              this.plugin.settings.retrieval.hybridAlpha = value;
+              await this.plugin.saveSettings();
+            })
+        );
+    }
+
     if (this.plugin.settings.retrieval.chunkSearch) {
       new Setting(containerEl)
         .setName('Top K Chunks')
@@ -208,39 +241,6 @@ export class VaultChatSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
             })
         );
-
-      new Setting(containerEl)
-        .setName('Hybrid Search (BM25 + Vector)')
-        .setDesc(
-          'Combine keyword matching with semantic search for better recall. Requires index rebuild to store chunk text.'
-        )
-        .addToggle((toggle) =>
-          toggle
-            .setValue(this.plugin.settings.retrieval.hybridSearch)
-            .onChange(async (value) => {
-              this.plugin.settings.retrieval.hybridSearch = value;
-              await this.plugin.saveSettings();
-              this.display();
-            })
-        );
-
-      if (this.plugin.settings.retrieval.hybridSearch) {
-        new Setting(containerEl)
-          .setName('Vector Weight (α)')
-          .setDesc(
-            'Balance between vector similarity (1.0) and keyword matching (0.0). Default: 0.7'
-          )
-          .addSlider((slider) =>
-            slider
-              .setLimits(0.1, 0.9, 0.1)
-              .setValue(this.plugin.settings.retrieval.hybridAlpha)
-              .setDynamicTooltip()
-              .onChange(async (value) => {
-                this.plugin.settings.retrieval.hybridAlpha = value;
-                await this.plugin.saveSettings();
-              })
-          );
-      }
 
       new Setting(containerEl)
         .setName('LLM Reranking')

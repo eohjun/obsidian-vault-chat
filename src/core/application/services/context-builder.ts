@@ -1,6 +1,6 @@
 import type { LLMMessage } from 'obsidian-llm-shared';
 import {
-  ChatMessage, Reference, SearchReport, searchSummary, referenceLabel,
+  ChatMessage, Reference, SearchReport, searchSummary, referenceLabel, sectionLabel,
 } from '../../domain/entities/chat-message';
 import { estimateTokens } from '../../domain/utils/token-estimator';
 
@@ -39,6 +39,9 @@ export class ContextBuilder {
     const packed = this.buildChunkContext(noteContents, Math.floor(this.contextWindowTokens * 0.5));
     const instructions = [SYSTEM_PROMPT];
     if (report) {
+      if (report.references.some(ref => ref.occurrence)) {
+        instructions.push('For repeated headings, cite [[Note Title]] and give the heading and occurrence outside the link.');
+      }
       instructions.push('Search report', searchSummary(report), ...report.references.map(referenceLabel));
     }
     const messages: LLMMessage[] = [{ role: 'system', content: instructions.join('\n') }];
@@ -76,7 +79,8 @@ export class ContextBuilder {
       const header = '### [[' + group[0].title + ']]\n';
       const footer = '\n---\n\n';
       for (const note of group) {
-        const heading = note.sectionHeading ? '#### ' + note.sectionHeading + '\n' : '';
+        const heading = note.sectionHeading
+          ? '#### ' + sectionLabel(note.sectionHeading, note.reference?.occurrence) + '\n' : '';
         const overhead = estimateTokens((sections.length ? '\n\n' : header + footer) + heading);
         const available = note.reference?.via === 'chunk' && !note.sectionHeading
           ? Math.min(remaining - overhead, this.maxChunkTokens) : remaining - overhead;

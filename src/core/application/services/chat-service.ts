@@ -14,7 +14,7 @@ import { ChunkSearchService } from './chunk-search-service';
 import { inSearchFolder, searchFolder } from '../../domain/utils/search-path';
 import { Candidate, previousTopic, queryHints, selectCandidates } from './note-selection';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
-import { extractSectionContent } from './note-chunker';
+import { sectionLookup } from './note-chunker';
 
 export interface ChatServiceConfig {
   ai: { provider: string; models: Record<string, string> };
@@ -207,7 +207,7 @@ export class ChatService {
           });
           report.method = 'chunks';
           return chunks.filter(c => allowed(c.notePath)).map(c => ({
-            via: 'chunk', notePath: c.notePath, title: c.noteTitle,
+            via: 'chunk', chunk: c, notePath: c.notePath, title: c.noteTitle,
             sectionHeading: c.sectionHeading, similarity: c.similarity,
           }));
         }
@@ -246,27 +246,36 @@ export class ChatService {
         report.references.push({ path, sectionHeading: candidate.sectionHeading, via, status: 'unreadable' });
         return;
       }
-      const add = (content: string, score: number, sectionHeading?: string) => {
-        const reference: Reference = { path, sectionHeading, via, status: 'omitted' };
+      const add = (content: string, score: number, sectionHeading?: string, occurrence?: number) => {
+        const reference: Reference = { path, sectionHeading, occurrence, via, status: 'omitted' };
         report.references.push(reference);
         contents.push({ path, title, similarity: score, sectionHeading, content, reference });
       };
       if (via === 'chunk') {
-        // Fill only this path's selected slots, skipping stale or repeated headings
-        // before falling back to a single excerpt of the current note.
+        // Fill only this path's selected slots with distinct live passages.
         const slots = candidates.filter(c => c.notePath === path).length;
-        const headings = new Set<string>();
-        let found = 0;
+        const lookup = sectionLookup(body);
+        const passages = new Set<string>();
+        let ambiguous = false;
         for (const hit of vectors) {
           const heading = hit.sectionHeading;
-          if (hit.notePath !== path || !heading || headings.has(heading)) continue;
-          headings.add(heading);
-          const section = extractSectionContent(body, heading);
-          if (!section) continue;
-          add(section, hit.similarity, heading);
-          if (++found === slots) break;
+          if (hit.notePath !== path || !heading) continue;
+          const section = lookup(heading, hit.chunk);
+          if (section === 'ambiguous') {
+            ambiguous = true;
+            report.references.push({ path, sectionHeading: heading, via, status: 'omitted' });
+            const issue = 'Ambiguous section omitted';
+            if (!report.issues.includes(issue)) report.issues.push(issue);
+            continue;
+          }
+          if (!section?.text) continue;
+          const key = heading + '\0' + (section.occurrence ?? 0);
+          if (passages.has(key)) continue;
+          passages.add(key);
+          add(section.text, hit.similarity, heading, section.occurrence);
+          if (passages.size === slots) break;
         }
-        if (found) return;
+        if (passages.size || ambiguous) return;
         if (!report.issues.includes('Using current note for missing section')) {
           report.issues.push('Using current note for missing section');
         }

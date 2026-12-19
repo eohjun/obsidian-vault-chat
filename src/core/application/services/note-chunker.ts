@@ -147,37 +147,45 @@ function prependTitle(content: string, noteTitle: string): string {
 // Re-export from shared utility for backward compatibility
 export { estimateTokens } from '../../domain/utils/token-estimator';
 
-/**
- * Extract section content from a full note markdown by heading name.
- * Used at query time to retrieve the text for a chunk match.
- */
-export function extractSectionContent(
-  markdown: string,
-  sectionHeading: string
-): string | null {
-  const content = stripFrontmatter(markdown);
+interface SectionIdentity {
+  headingLevel: number;
+  noteTitle: string;
+  indexedContent?: string;
+  repeatedHeading: boolean;
+}
 
-  // Handle "상세 설명 > 소제목" format
-  if (sectionHeading.includes(' > ')) {
-    const [, subHeading] = sectionHeading.split(' > ');
-    const subSections = splitByHeading(content, 4);
-    for (const sub of subSections) {
-      const heading = sub.heading.replace(/^#+\s*/, '').trim();
-      if (heading === subHeading) {
-        return sub.body.trim();
-      }
-    }
-    return null;
+// Use the same parent boundaries as chunkNote, but keep short or recently edited sections.
+export function sectionLookup(markdown: string) {
+  const sections = new Map<string, { level: number; text: string }[]>();
+  function add(heading: string, level: number, body: string) {
+    const matches = sections.get(heading) ?? [];
+    matches.push({ level, text: body.trim() });
+    sections.set(heading, matches);
   }
-
-  // Match H2 section
-  const h2Sections = splitByHeading(content, 2);
-  for (const section of h2Sections) {
+  for (const section of splitByHeading(stripFrontmatter(markdown), 2)) {
     const heading = section.heading.replace(/^#+\s*/, '').trim();
-    if (heading === sectionHeading) {
-      return section.body.trim();
+    add(heading, 2, section.body);
+    if (heading !== '상세 설명') continue;
+    for (const sub of splitByHeading(section.body, 4)) {
+      add(heading + ' > ' + sub.heading.replace(/^#+\s*/, '').trim(), 4, sub.body);
     }
   }
 
-  return null;
+  return (heading: string, identity?: SectionIdentity) => {
+    const matches = (sections.get(heading) ?? []).filter(s =>
+      !identity?.headingLevel || s.level === identity.headingLevel);
+    if (!matches.length) return null;
+    if (matches.length === 1 && !identity?.repeatedHeading) return { text: matches[0].text };
+
+    // Index order can change after edits. Only a verified live body can disambiguate it.
+    const exact = matches.filter(s => identity?.indexedContent &&
+      prependTitle(s.text, identity.noteTitle) === identity.indexedContent);
+    if (exact.length !== 1) return 'ambiguous' as const;
+    return { text: exact[0].text, occurrence: matches.length > 1 ? matches.indexOf(exact[0]) + 1 : undefined };
+  };
+}
+
+export function extractSectionContent(markdown: string, sectionHeading: string): string | null {
+  const section = sectionLookup(markdown)(sectionHeading);
+  return section && section !== 'ambiguous' ? section.text : null;
 }

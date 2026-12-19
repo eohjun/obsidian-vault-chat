@@ -1,7 +1,9 @@
 import type { ChatMessage, MatchKind, SourceNote } from '../../domain/entities/chat-message';
 import type { IVaultReader, NoteMetadata } from '../../domain/interfaces/i-vault-reader';
+import type { ChunkSearchResult } from './chunk-search-service';
 
 export interface Candidate extends SourceNote {
+  chunk?: ChunkSearchResult;
   via: MatchKind;
   subject?: boolean;
 }
@@ -125,7 +127,8 @@ export async function selectCandidates(
   const byPath = new Map(others.map(hit => [hit.notePath, hit]));
   const remaining = vectors.filter(v => {
     const subject = pinned.get(v.notePath);
-    return !subject || (v.via === 'chunk' && v.sectionHeading !== subject.sectionHeading);
+    return !subject || (v.via === 'chunk' &&
+      (v.sectionHeading !== subject.sectionHeading || v.chunk?.sectionIndex !== subject.chunk?.sectionIndex));
   });
   const ranked = remaining.map(candidate => ({
     candidate, score: alpha * candidate.similarity + (1 - alpha) * (byPath.get(candidate.notePath)?.similarity ?? 0),

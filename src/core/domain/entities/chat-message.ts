@@ -9,6 +9,7 @@ export type MatchKind = 'note' | 'chunk' | 'title' | 'alias' | 'keyword' | 'link
 export interface Reference {
   path: string;
   sectionHeading?: string;
+  occurrence?: number;
   via: MatchKind;
   status: 'included' | 'partial' | 'omitted' | 'unreadable';
 }
@@ -41,8 +42,13 @@ export function searchSummary(report: SearchReport): string {
   return [...parts, ...report.issues].join(' · ');
 }
 
+export function sectionLabel(heading: string, occurrence?: number): string {
+  return occurrence ? heading + ' (occurrence ' + occurrence + ')' : heading;
+}
+
 export function referenceLabel(ref: Reference): string {
-  return [ref.path + (ref.sectionHeading ? '#' + ref.sectionHeading : ''), ref.via, ref.status].join(' · ');
+  const section = ref.sectionHeading ? '#' + sectionLabel(ref.sectionHeading, ref.occurrence) : '';
+  return [ref.path + section, ref.via, ref.status].join(' · ');
 }
 
 export interface ChatMessage {

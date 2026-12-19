@@ -10,6 +10,9 @@ export interface ChunkSearchResult {
   noteTitle: string;
   sectionHeading: string;
   sectionIndex: number;
+  headingLevel: number;
+  indexedContent?: string;
+  repeatedHeading: boolean;
   similarity: number;
 }
 
@@ -82,6 +85,16 @@ export class ChunkSearchService {
       finalScores = vectorScores;
     }
 
+    // Count before thresholding. A sibling may not score but can still be mistaken
+    // for the hit if the indexed passage was deleted and only its sibling remains.
+    const headingCounts = new Map<string, number>();
+    const headingKey = (chunk: typeof chunks[number]) => chunk.notePath + '\0' + chunk.sectionHeading;
+    for (const chunk of chunks) {
+      if (chunk.sectionIndex === undefined) continue;
+      const key = headingKey(chunk);
+      headingCounts.set(key, (headingCounts.get(key) ?? 0) + 1);
+    }
+
     // Build results, filter by threshold, sort, and limit
     const results: ChunkSearchResult[] = [];
     for (let i = 0; i < chunks.length; i++) {
@@ -93,6 +106,9 @@ export class ChunkSearchService {
           noteTitle: chunks[i].noteTitle,
           sectionHeading: chunks[i].sectionHeading,
           sectionIndex: chunks[i].sectionIndex,
+          headingLevel: chunks[i].headingLevel,
+          indexedContent: chunks[i].content,
+          repeatedHeading: (headingCounts.get(headingKey(chunks[i])) ?? 0) > 1,
           similarity: finalScores[i],
         });
       }

@@ -85,6 +85,92 @@ async function fixture(legacy = false) {
   return { plugin, api, provider, contents, files, adapter, snapshot, initial, service, repo, emit, ready: () => ready() };
 }
 
+const query = 'Duet의 장비';
+const first = 'WRONG_FIRST ' + 'older '.repeat(60);
+const last = 'LIVE_ANSWER ' + 'equipment '.repeat(60);
+const repeated = '## 실험\n' + first + '\n## 실험\n' + last;
+
+async function indexExperiments(markdown: string, both = false) {
+  const f = await fixture();
+  const path = 'Notes/Duet.md';
+  f.files.set(path, Object.assign(new TFile(), { path, basename: 'Duet', extension: 'md' }));
+  f.contents.set(path, markdown);
+  f.plugin.settings.retrieval.similarityThreshold = 0.65;
+  f.api.embedQuery.mockImplementation(async text =>
+    text === query || text.includes('LIVE_ANSWER') || both ? [1, 0] : [0, 1]);
+  expect((await f.service.updateNote(path, 'Duet')).embedded).toBe(2);
+  const stored = await f.repo.findAll(f.provider);
+  expect(stored.map(c => c.sectionIndex)).toEqual([0, 1]);
+  expect(stored.map(c => c.vector)).toEqual([both ? [1, 0] : [0, 1], [1, 0]]);
+  f.api.embedQuery.mockClear();
+  const generate = vi.spyOn(f.plugin.aiService, 'generateText').mockResolvedValue({
+    success: true, text: 'answer', model: 'offline', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  });
+  const chat = f.plugin['chatService'];
+  const ask = async (current = markdown) => {
+    f.contents.set(path, current);
+    const reply = await chat.sendMessage(query);
+    expect(f.api.embedQuery.mock.calls).toEqual([[query]]);
+    expect(f.api.searchSimilar).not.toHaveBeenCalled();
+    expect(reply.search?.method).toBe('chunks');
+    expect(reply.search?.vectorCandidates).toBe(both ? 2 : 1);
+    return { reply, prompt: generate.mock.calls[0][0].map(m => m.content).join('\n') };
+  };
+  return { ask, path, chat };
+}
+
+it.each([
+  ['distinct H2', '## 구형\n' + first + '\n## 실험\n' + last],
+  ['repeated H2', repeated],
+  ['H4 under different parents', '## 구형\n#### 실험\n' + first + '\n## 상세 설명\n#### 실험\n' + last],
+  ['repeated H4', '## 상세 설명\n#### 실험\n' + first + '\n#### 실험\n' + last],
+  ['reordered H2', repeated, '## 실험\n' + last + '\n## 실험\n' + first],
+])('cites only the indexed live passage after updateNote for %s', async (kind, indexed, current = indexed) => {
+  const { ask, path, chat } = await indexExperiments(indexed);
+  const { reply, prompt } = await ask(current);
+  expect(reply.sources.map(s => s.notePath)).toEqual([path]);
+  expect(reply.search?.references[0].status).toBe('included');
+  expect(prompt).toContain('LIVE_ANSWER');
+  expect(prompt).not.toContain('WRONG_FIRST');
+  if (kind.startsWith('repeated') || kind.startsWith('reordered')) {
+    const occurrence = kind.startsWith('reordered') ? 1 : 2;
+    expect(prompt).toContain('실험 (occurrence ' + occurrence + ')');
+    const saved = await chat.loadSession(chat.getCurrentSession()!.id);
+    expect(saved!.messages[1].search?.references[0]).toMatchObject({ path, occurrence, status: 'included' });
+  }
+});
+
+it.each([
+  ['edited', repeated.replace('LIVE_ANSWER', 'CHANGED')],
+  ['removed', '## 실험\n' + first],
+  ['duplicated', '## 실험\n' + last + '\n## 실험\n' + last],
+  ['edited and moved', '## 실험\nCHANGED ' + last + '\n## 실험\n' + first],
+])('omits the unresolved repeated heading when the indexed passage was %s', async (kind, current) => {
+  const { ask, path, chat } = await indexExperiments(repeated);
+  const { reply, prompt } = await ask(current);
+  expect(reply.sources).toEqual([]);
+  expect(prompt).not.toMatch(/WRONG_FIRST|LIVE_ANSWER|CHANGED/);
+  expect(prompt).toContain('Ambiguous section');
+  const saved = await chat.loadSession(chat.getCurrentSession()!.id);
+  expect(saved!.messages[1].search?.references).toMatchObject([{ path, status: 'omitted' }]);
+});
+
+it('retains both distinct hits under a repeated heading without duplicating either one', async () => {
+  const { ask } = await indexExperiments(repeated, true);
+  const { prompt } = await ask();
+  expect(prompt.match(/WRONG_FIRST|LIVE_ANSWER/g)).toEqual(['WRONG_FIRST', 'LIVE_ANSWER']);
+  expect(prompt).toContain('#### 실험 (occurrence 1)\nWRONG_FIRST');
+  expect(prompt).toContain('#### 실험 (occurrence 2)\nLIVE_ANSWER');
+});
+
+it('uses the current text of an edited unique heading', async () => {
+  const indexed = repeated.replace('## 실험', '## 구형');
+  const { ask } = await indexExperiments(indexed);
+  const { prompt } = await ask(indexed.replace('LIVE_ANSWER', 'LATEST_EDIT'));
+  expect(prompt).toContain('LATEST_EDIT');
+  expect(prompt).not.toMatch(/LIVE_ANSWER|WRONG_FIRST/);
+});
+
 it('ignores startup creates, then debounces create and modify independently per path', async () => {
   const { api, ready, emit, plugin, repo } = await fixture();
   vi.useFakeTimers();

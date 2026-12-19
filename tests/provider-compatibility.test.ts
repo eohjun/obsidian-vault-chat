@@ -72,6 +72,7 @@ for (const provider of [new OpenAIProvider(), new ClaudeProvider(), new GeminiPr
     const [request] = mock.mock.calls[0];
     expect(request).toMatchObject({ url: config.endpoint + '/models', method: 'GET' });
     expect(request).not.toHaveProperty('body');
+    expect(request).not.toHaveProperty('headers.anthropic-dangerous-direct-browser-access');
     mock.mockResolvedValueOnce({ status: 401 } as never);
     expect(await service.testApiKey(id)).toBe(false);
     mock.mockRejectedValueOnce(new Error('offline'));
@@ -98,7 +99,15 @@ for (const provider of [new OpenAIProvider(), new ClaudeProvider(), new GeminiPr
     expect(token).toHaveBeenCalledWith('ok');
     const [url, init] = fetchMock.mock.calls[0];
     const body = JSON.parse(String(request.body));
-    expect(init?.headers).toEqual(request.headers);
+    expect(request.headers).not.toHaveProperty('anthropic-dangerous-direct-browser-access');
+    if (id === 'claude') {
+      expect(init?.redirect).toBe('error');
+      expect(init?.credentials).toBe('omit');
+      expect(init?.headers).toEqual({ ...request.headers, 'anthropic-dangerous-direct-browser-access': 'true' });
+    } else {
+      expect(init?.headers).toEqual(request.headers);
+      expect(init?.redirect).toBeUndefined();
+    }
     expect(JSON.stringify(init?.headers)).toContain(key);
     const streamBody = JSON.parse(String(init?.body));
     expect(streamBody).toEqual(id === 'gemini' ? body : {
@@ -167,4 +176,74 @@ it('keeps custom model IDs, encodes Gemini URLs and never sends the key in the U
     url: AI_PROVIDERS.gemini.endpoint + '/models/' + encodeURIComponent(custom) + ':generateContent',
     headers: { 'x-goog-api-key': 'fixture' },
   });
+});
+
+it('distinguishes Gemini API_KEY_INVALID from other 400s without exposing response content', async () => {
+  const mock = vi.mocked(requestUrl);
+  const provider = new GeminiProvider();
+  const body = (reason: string) => ({ status: 400, json: { error: {
+    status: 'INVALID_ARGUMENT', message: 'fixture-only API_KEY_INVALID',
+    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }],
+  } } });
+  mock.mockResolvedValueOnce(body('API_KEY_INVALID') as never);
+  expect(await provider.testApiKey('fixture-only')).toBe(false);
+  for (const response of [body('OTHER'), { status: 400, get json() { throw new Error('fixture-only'); } }]) {
+    mock.mockResolvedValueOnce(response as never);
+    await expect(provider.testApiKey('fixture-only')).rejects.toThrow(/^Gemini.*HTTP 400.*key could not be verified\.$/);
+  }
+});
+
+it('restricts Claude streaming to desktop and the exact official Messages URL', async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = new ClaudeProvider();
+  const { Platform } = await import('obsidian');
+  const api = vi.spyOn(provider, 'config', 'get');
+  try {
+    for (const endpoint of ['https://api.anthropic.com.example.org/v1', 'http://api.anthropic.com/v1', 'https://api.anthropic.com/v1/other']) {
+      api.mockReturnValue({ ...AI_PROVIDERS.claude, endpoint });
+      expect((await provider.streamText([], 'mock-only', vi.fn())).success).toBe(false);
+    }
+    api.mockRestore();
+    Object.assign(Platform, { isDesktopApp: false });
+    expect((await provider.streamText([], 'mock-only', vi.fn())).success).toBe(false);
+    Object.assign(Platform, { isDesktopApp: true });
+    expect((await provider.streamText([], '', vi.fn())).success).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    api.mockRestore();
+    Object.assign(Platform, { isDesktopApp: true });
+  }
+});
+
+it('reports Claude organization policy once without disclosing the body or retrying', async () => {
+  const blocked = new Response(JSON.stringify({ error: {
+    type: 'authentication_error', message: 'CORS requests are not allowed for this Organization fixture-only',
+  } }), { status: 401 });
+  const fetchMock = vi.fn().mockResolvedValue(blocked);
+  vi.stubGlobal('fetch', fetchMock);
+  const result = await new ClaudeProvider().streamText([], 'fixture-only', vi.fn());
+  expect(result.success).toBe(false);
+  expect(result.error).toMatch(/organization or workspace/i);
+  expect(result.error).not.toContain('fixture-only');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(requestUrl).not.toHaveBeenCalled();
+});
+
+it('keeps ordinary Claude authentication failures separate and never follows redirects', async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response('untrusted body', { status: 401 }))
+    .mockRejectedValueOnce(new TypeError('redirect fixture-only'));
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = new ClaudeProvider();
+  expect((await provider.streamText([], 'fixture-only', vi.fn())).error).toContain('Invalid API key');
+  const redirected = await provider.streamText([], 'fixture-only', vi.fn());
+  expect(redirected.success).toBe(false);
+  expect(redirected.error).not.toContain('fixture-only');
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  for (const [url, init] of fetchMock.mock.calls) {
+    expect(url).toBe('https://api.anthropic.com/v1/messages');
+    expect(init.redirect).toBe('error');
+  }
+  expect(requestUrl).not.toHaveBeenCalled();
 });

@@ -4,6 +4,7 @@ import {
   type AIProviderType, type LLMMessage, type LLMCompletionResponse,
 } from 'obsidian-llm-shared';
 import type { IAIProvider, AIRequestOptions, StreamCallback } from '../../core/domain/interfaces/i-ai-provider';
+import { GeminiKeyCheckError } from '../../core/domain/errors/ai-errors';
 import { inputBudget } from '../../core/domain/constants/model-configs';
 import { estimateTokens } from '../../core/domain/utils/token-estimator';
 import { readCompletionStream } from './stream-response';
@@ -27,10 +28,25 @@ export abstract class BaseProvider implements IAIProvider {
       throw: false,
     });
     if (response.status === 401 || response.status === 403) return false;
+    if (this.id === 'gemini' && response.status === 400) {
+      // Obsidian parses response.json lazily and may throw for non-JSON errors.
+      let details: unknown;
+      try {
+        details = response.json?.error?.details;
+      } catch {
+        throw new GeminiKeyCheckError();
+      }
+      if (Array.isArray(details) && details.some(detail => detail?.reason === 'API_KEY_INVALID')) return false;
+      throw new GeminiKeyCheckError();
+    }
     if (response.status !== 200 || !Array.isArray(this.id === 'gemini' ? response.json?.models : response.json?.data)) {
       throw new Error('Model listing failed');
     }
     return true;
+  }
+
+  protected fetchStream(url: string, headers: Record<string, string>, body: string): Promise<Response> {
+    return fetch(url, { method: 'POST', headers, body });
   }
 
   generateText(messages: LLMMessage[], apiKey: string, options?: AIRequestOptions) {
@@ -59,7 +75,7 @@ export abstract class BaseProvider implements IAIProvider {
       if (onToken) {
         if (this.id !== 'gemini') body.stream = true;
         if (this.id === 'openai') body.stream_options = { include_usage: true };
-        const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+        const response = await this.fetchStream(url, headers, JSON.stringify(body));
         raw = await readCompletionStream(response, this.id, onToken);
       } else {
         const response = await requestUrl({ url, method: 'POST', headers, body: JSON.stringify(body), throw: false });

@@ -9,7 +9,7 @@ export class Notice {
 }
 export class Modal {}
 export class Setting {}
-export const Platform = {};
+export const Platform = { isDesktopApp: true };
 export const normalizePath = (p: string) => p;
 export const requestUrl = async () => ({});
 export class FuzzySuggestModal {}

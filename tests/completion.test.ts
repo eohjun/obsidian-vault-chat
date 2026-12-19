@@ -10,7 +10,7 @@ import { createChatSession } from '../src/core/domain/entities/chat-session';
 import { inputBudget, estimatedCost } from '../src/core/domain/constants/model-configs';
 import { mergeSettings, migrateSettings } from '../src/settings';
 
-vi.mock('obsidian', () => ({ requestUrl: vi.fn() }));
+vi.mock('obsidian', () => ({ requestUrl: vi.fn(), Platform: { isDesktopApp: true } }));
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetAllMocks();

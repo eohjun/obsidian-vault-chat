@@ -39,3 +39,9 @@ export class VaultEmbeddingsUnavailableError extends Error {
     this.name = 'VaultEmbeddingsUnavailableError';
   }
 }
+
+export class GeminiKeyCheckError extends AIError {
+  constructor() {
+    super('Gemini rejected the model list request (HTTP 400). The API key could not be verified.', 'GEMINI_KEY_CHECK');
+  }
+}

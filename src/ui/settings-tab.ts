@@ -4,6 +4,7 @@ import {
   AI_PROVIDERS,
   getModelsByProvider,
 } from 'obsidian-llm-shared';
+import { GeminiKeyCheckError } from '../core/domain/errors/ai-errors';
 import { SUPPORTED_PROVIDERS } from '../settings';
 import type VaultChatPlugin from '../main';
 
@@ -107,8 +108,8 @@ export class VaultChatSettingTab extends PluginSettingTab {
             try {
               const ok = await this.plugin.aiService.testApiKey(currentProvider);
               new Notice(ok ? 'API key is valid!' : 'API key is invalid');
-            } catch {
-              new Notice('Connection test failed');
+            } catch (error) {
+              new Notice(error instanceof GeminiKeyCheckError ? error.message : 'Connection test failed');
             } finally {
               button.setDisabled(false);
               button.setButtonText('Test');

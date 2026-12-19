@@ -1,4 +1,4 @@
-import { getModelConfig } from '../../domain/constants/model-configs';
+import { estimatedCost, inputBudget } from '../../domain/constants/model-configs';
 import { ChatMessage, SourceNote, createChatMessage } from '../../domain/entities/chat-message';
 import { ChatSession, createChatSession } from '../../domain/entities/chat-session';
 import { IVaultReader } from '../../domain/interfaces/i-vault-reader';
@@ -110,9 +110,9 @@ export class ChatService {
     }
 
     // 3. Build LLM context (auto-detects chunk mode via sectionHeading)
-    const currentModel = this.settings.ai.models[this.settings.ai.provider];
-    const modelConfig = getModelConfig(currentModel);
-    const contextWindow = modelConfig?.contextWindow ?? 128000;
+    const provider = this.settings.ai.provider;
+    const currentModel = this.settings.ai.models[provider];
+    const contextWindow = inputBudget(provider, currentModel);
     const contextBuilder = new ContextBuilder(contextWindow);
 
     const { messages: llmMessages } = contextBuilder.build(
@@ -132,6 +132,9 @@ export class ChatService {
       sources
     );
 
+    assistantMessage.estimatedCostUSD = estimatedCost(
+      provider, currentModel, response.usage.inputTokens, response.usage.outputTokens
+    );
     this.currentSession!.messages.push(assistantMessage);
 
     // 6. Save session
@@ -183,9 +186,9 @@ export class ChatService {
     }
 
     // Build context
-    const currentModel = this.settings.ai.models[this.settings.ai.provider];
-    const modelConfig = getModelConfig(currentModel);
-    const contextWindow = modelConfig?.contextWindow ?? 128000;
+    const provider = this.settings.ai.provider;
+    const currentModel = this.settings.ai.models[provider];
+    const contextWindow = inputBudget(provider, currentModel);
     const contextBuilder = new ContextBuilder(contextWindow);
 
     const { messages: llmMessages } = contextBuilder.build(
@@ -204,6 +207,9 @@ export class ChatService {
       sources
     );
 
+    assistantMessage.estimatedCostUSD = estimatedCost(
+      provider, currentModel, response.usage.inputTokens, response.usage.outputTokens
+    );
     this.currentSession!.messages.push(assistantMessage);
     await this.sessionRepository.save(this.currentSession!);
 

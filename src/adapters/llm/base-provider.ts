@@ -1,113 +1,23 @@
 import { requestUrl } from 'obsidian';
 import {
-  AIProviderType,
-  AIProviderConfig,
-  AI_PROVIDERS,
-  LLMMessage,
-  LLMCompletionResponse,
+  AI_PROVIDERS, getModelConfig, migrateModelId,
+  type AIProviderType, type LLMMessage, type LLMCompletionResponse,
 } from 'obsidian-llm-shared';
-import { IAIProvider, AIRequestOptions, StreamCallback } from '../../core/domain/interfaces/i-ai-provider';
-
-export type { AIRequestOptions, StreamCallback } from '../../core/domain/interfaces/i-ai-provider';
+import type { IAIProvider, AIRequestOptions, StreamCallback } from '../../core/domain/interfaces/i-ai-provider';
+import { inputBudget } from '../../core/domain/constants/model-configs';
+import { estimateTokens } from '../../core/domain/utils/token-estimator';
+import { readCompletionStream } from './stream-response';
 
 export abstract class BaseProvider implements IAIProvider {
   abstract readonly id: AIProviderType;
+  protected abstract headers(apiKey: string): Record<string, string>;
+  protected abstract url(model: string, stream: boolean): string;
+  protected abstract build(messages: LLMMessage[], model: string, options: AIRequestOptions): Record<string, unknown>;
+  protected abstract parse(raw: unknown): LLMCompletionResponse;
 
-  get config(): AIProviderConfig {
+  get config() {
     return AI_PROVIDERS[this.id];
   }
-
-  protected async makeRequest<T>(
-    url: string,
-    method: string,
-    headers: Record<string, string>,
-    body?: string
-  ): Promise<T> {
-    const opts: any = { url, method, headers, throw: false };
-    if (body) opts.body = body;
-    const response = await requestUrl(opts);
-
-    // requestUrl with throw:false returns response even on error status
-    if (response.status >= 400) {
-      const errorBody = response.json?.error?.message || response.text || `status ${response.status}`;
-      throw new Error(`API error (${response.status}): ${errorBody}`);
-    }
-
-    return response.json as T;
-  }
-
-  /**
-   * Stream SSE response using fetch(). Returns collected full text.
-   * Each provider calls this with its own SSE line parser.
-   */
-  protected async streamSSE(
-    url: string,
-    headers: Record<string, string>,
-    body: string,
-    onToken: StreamCallback,
-    parseLine: (line: string) => string | null
-  ): Promise<string> {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`API error (${response.status}): ${errorText}`);
-    }
-
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error('No response body');
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed === 'data: [DONE]') continue;
-        if (!trimmed.startsWith('data: ')) continue;
-
-        const token = parseLine(trimmed.slice(6));
-        if (token) {
-          fullText += token;
-          onToken(token);
-        }
-      }
-    }
-
-    if (!fullText) throw new Error('Stream ended without text');
-    return fullText;
-  }
-
-  protected normalizeError(error: unknown): { message: string; code: string } {
-    if (error instanceof Error) {
-      const msg = error.message;
-      if (msg.includes('429') || msg.includes('rate')) {
-        return { message: 'Rate limit exceeded. Please try again later.', code: 'RATE_LIMIT' };
-      }
-      if (msg.includes('401') || msg.includes('403')) {
-        return { message: 'Invalid API key or unauthorized access.', code: 'AUTH_ERROR' };
-      }
-      if (msg.includes('timeout') || msg.includes('ETIMEDOUT')) {
-        return { message: 'Request timed out.', code: 'TIMEOUT' };
-      }
-      return { message: msg, code: 'UNKNOWN' };
-    }
-    return { message: 'An unknown error occurred', code: 'UNKNOWN' };
-  }
-
-  protected abstract headers(apiKey: string): Record<string, string>;
 
   async testApiKey(apiKey: string): Promise<boolean> {
     const response = await requestUrl({
@@ -117,19 +27,68 @@ export abstract class BaseProvider implements IAIProvider {
       throw: false,
     });
     if (response.status === 401 || response.status === 403) return false;
-    if (response.status !== 200) throw new Error('Model listing failed');
+    if (response.status !== 200 || !Array.isArray(this.id === 'gemini' ? response.json?.models : response.json?.data)) {
+      throw new Error('Model listing failed');
+    }
     return true;
   }
 
-  abstract generateText(
-    messages: LLMMessage[],
-    apiKey: string,
-    options?: AIRequestOptions
-  ): Promise<LLMCompletionResponse>;
-  abstract streamText(
-    messages: LLMMessage[],
-    apiKey: string,
-    onToken: StreamCallback,
-    options?: AIRequestOptions
-  ): Promise<LLMCompletionResponse>;
+  generateText(messages: LLMMessage[], apiKey: string, options?: AIRequestOptions) {
+    return this.complete(messages, apiKey, options);
+  }
+
+  streamText(messages: LLMMessage[], apiKey: string, onToken: StreamCallback, options?: AIRequestOptions) {
+    return this.complete(messages, apiKey, options, onToken);
+  }
+
+  private async complete(
+    messages: LLMMessage[], apiKey: string, options: AIRequestOptions = {}, onToken?: StreamCallback
+  ): Promise<LLMCompletionResponse> {
+    const model = migrateModelId(this.id, options.model || this.config.defaultModel);
+    try {
+      const config = getModelConfig(model);
+      if (config && config.provider !== this.id) throw new Error('Choose a model for the selected provider');
+      const budget = inputBudget(this.id, model, options.maxTokens);
+      if (messages.reduce((sum, m) => sum + estimateTokens(m.content), 0) > budget) {
+        throw new Error('Estimated input exceeds the model budget');
+      }
+      const body = this.build(messages, model, options);
+      const url = this.url(model, !!onToken);
+      const headers = this.headers(apiKey);
+      let raw: unknown;
+      if (onToken) {
+        if (this.id !== 'gemini') body.stream = true;
+        if (this.id === 'openai') body.stream_options = { include_usage: true };
+        const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+        raw = await readCompletionStream(response, this.id, onToken);
+      } else {
+        const response = await requestUrl({ url, method: 'POST', headers, body: JSON.stringify(body), throw: false });
+        if (response.status >= 400) throw new Error(`API error (${response.status})`);
+        raw = response.json;
+      }
+
+      const result = this.parse(raw);
+      const data = raw as {
+        stop_reason?: string;
+        candidates?: { finishReason?: string }[];
+        choices?: { finish_reason?: string }[];
+      };
+      const finish = this.id === 'claude' ? data?.stop_reason
+        : this.id === 'gemini' ? data?.candidates?.[0]?.finishReason : data?.choices?.[0]?.finish_reason;
+      if (result.success && !finish) {
+        return { ...result, model, success: false, text: '', error: 'Missing completion status' };
+      }
+      return { ...result, model: result.model || model };
+    } catch (error) {
+      let message = error instanceof Error ? error.message : 'An unknown error occurred';
+      if (message === 'API error (429)') message = 'Rate limit exceeded. Please try again later.';
+      if (/^API error \((401|403)\)$/.test(message)) message = 'Invalid API key or unauthorized access.';
+      if (/timeout|ETIMEDOUT/i.test(message)) message = 'Request timed out.';
+      return {
+        success: false, text: '', model,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        error: message,
+      };
+    }
+  }
 }

@@ -1,6 +1,6 @@
 import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile, debounce } from 'obsidian';
 import { ProgressModal } from './ui/progress-modal';
-import { VaultChatSettings, mergeSettings } from './settings';
+import { VaultChatSettings, mergeSettings, migrateSettings } from './settings';
 import { AIService } from './core/application/services/ai-service';
 import { ChatService } from './core/application/services/chat-service';
 import { NoteExportService } from './core/application/services/note-export-service';
@@ -151,7 +151,10 @@ export default class VaultChatPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    this.settings = mergeSettings(await this.loadData());
+    const saved = await this.loadData();
+    const migrated = migrateSettings(saved);
+    this.settings = mergeSettings(migrated);
+    if (migrated !== saved) await this.saveData(migrated);
   }
 
   async saveSettings(): Promise<void> {

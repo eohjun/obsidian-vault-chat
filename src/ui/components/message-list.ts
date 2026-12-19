@@ -155,6 +155,9 @@ export class MessageList {
 
     const roleEl = msgEl.createEl('div', { cls: 'vault-chat-message-role' });
     roleEl.textContent = message.role === 'user' ? 'You' : 'Vault Chat';
+    if (typeof message.estimatedCostUSD === 'number' && message.estimatedCostUSD > 0) {
+      roleEl.textContent += ` · Reply estimate $${message.estimatedCostUSD.toPrecision(3)}`;
+    }
 
     const contentEl = msgEl.createEl('div', { cls: 'vault-chat-message-content' });
 

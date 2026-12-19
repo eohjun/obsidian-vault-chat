@@ -72,22 +72,21 @@ export class VaultChatSettingTab extends PluginSettingTab {
 
     // Model selector - use getModelsByProvider from obsidian-llm-shared
     const models = getModelsByProvider(currentProvider);
-    const modelOptions: Record<string, string> = {};
+    const modelOptions: Record<string, string> = Object.create(null);
+    const selected = this.plugin.settings.ai.models[currentProvider] || providerConfig.defaultModel;
     for (const model of models) {
       if (model.deprecated) continue;
-      modelOptions[model.id] = model.displayName;
+      modelOptions[model.id] = `${model.displayName} ($${model.inputCostPer1M} / $${model.outputCostPer1M})`;
     }
+    if (!modelOptions[selected]) modelOptions[selected] = `${selected} (custom, price unknown)`;
 
     new Setting(containerEl)
       .setName('Model')
-      .setDesc('Select the AI model')
+      .setDesc('Standard USD per million input / output tokens. Long inputs may cost more.')
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(modelOptions)
-          .setValue(
-            this.plugin.settings.ai.models[currentProvider] ||
-              providerConfig.defaultModel
-          )
+          .setValue(selected)
           .onChange(async (value) => {
             this.plugin.settings.ai.models[currentProvider] = value;
             await this.plugin.saveSettings();
@@ -120,7 +119,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
     // Temperature
     new Setting(containerEl)
       .setName('Temperature')
-      .setDesc('Controls randomness (0.0 = focused, 1.0 = creative)')
+      .setDesc('Used only by models that support temperature.')
       .addSlider((slider) =>
         slider
           .setLimits(0, 1, 0.1)

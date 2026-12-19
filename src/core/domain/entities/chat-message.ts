@@ -11,6 +11,7 @@ export interface ChatMessage {
   content: string;
   sources: SourceNote[];
   timestamp: string;
+  estimatedCostUSD?: number;
 }
 
 export function createChatMessage(

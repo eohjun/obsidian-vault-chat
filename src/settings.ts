@@ -1,8 +1,8 @@
 import {
   AIProviderType,
   AI_PROVIDERS,
-  isDeprecatedModel,
-  getModelConfig,
+  migrateModelId,
+  migrateModelSelection,
 } from 'obsidian-llm-shared';
 
 export interface VaultChatSettings {
@@ -11,6 +11,7 @@ export interface VaultChatSettings {
     models: Record<string, string>;
     apiKeys: Record<string, string>;
     temperature: number;
+    grokReasoningEffort?: 'none';
   };
   retrieval: {
     topK: number;
@@ -72,11 +73,34 @@ export const DEFAULT_SETTINGS: VaultChatSettings = {
 
 export const SUPPORTED_PROVIDERS: AIProviderType[] = ['claude', 'openai', 'gemini'];
 
+// Persist only known replacements. Do not expand defaults into existing data on load.
+export function migrateSettings(saved: Partial<VaultChatSettings> | null) {
+  const ai = saved?.ai;
+  if (!ai?.models) return saved;
+  const models = { ...ai.models };
+  let changed = false;
+  let grokEffort = ai.grokReasoningEffort;
+  for (const [provider, id] of Object.entries(ai.models)) {
+    if (typeof id !== 'string') continue;
+    if (provider === 'grok' || provider === 'xai') {
+      const selection = migrateModelSelection(provider, id);
+      models[provider] = selection.model;
+      if (selection.reasoningEffort) grokEffort = selection.reasoningEffort;
+    } else {
+      models[provider] = migrateModelId(provider, id);
+    }
+    if (models[provider] !== id) changed = true;
+  }
+  if (!changed) return saved;
+  const migrated = { ...ai, models };
+  if (grokEffort) migrated.grokReasoningEffort = grokEffort;
+  return { ...saved, ai: migrated };
+}
+
 export function mergeSettings(saved: Partial<VaultChatSettings> | null): VaultChatSettings {
   const models = { ...DEFAULT_SETTINGS.ai.models, ...saved?.ai?.models };
   for (const provider of SUPPORTED_PROVIDERS) {
-    const model = models[provider];
-    if (typeof model !== 'string' || isDeprecatedModel(model) || getModelConfig(model)?.provider !== provider) {
+    if (typeof models[provider] !== 'string' || !models[provider]) {
       models[provider] = AI_PROVIDERS[provider].defaultModel;
     }
   }

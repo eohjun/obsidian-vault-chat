@@ -57,7 +57,7 @@ it('reads each source note once per chat turn while retaining both sections', as
   const reader = { readNote: vi.fn(async () => 'content') };
   const chat = new ChatService(
     reader,
-    { generateText: async () => ({ success: true, text: 'answer' }) } as never,
+    { generateText: async () => ({ success: true, text: 'answer', usage: { inputTokens: 1000, outputTokens: 200 } }) } as never,
     {} as never,
     { deleteOldest: vi.fn(), save: vi.fn() } as never,
     settings, service,
@@ -65,6 +65,7 @@ it('reads each source note once per chat turn while retaining both sections', as
   );
   for (const n of [1, 2]) {
     const message = await chat.sendMessage('question');
+    expect(message.estimatedCostUSD).toBeCloseTo(0.0002, 8);
     expect(message.sources.map(s => s.sectionHeading)).toEqual(['first', 'second']);
     expect(reader.readNote).toHaveBeenCalledTimes(n);
     expect(reader.readNote).toHaveBeenLastCalledWith('Notes/sub/a.md');

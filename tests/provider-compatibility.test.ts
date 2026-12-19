@@ -18,23 +18,30 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function loadSettings(saved: unknown) {
+async function loadSettings(saved: unknown, expectedSave?: unknown) {
   const plugin = Object.assign(Object.create(VaultChatPlugin.prototype), {
     loadData: async () => saved, saveData: vi.fn(),
   });
   await plugin.loadSettings();
-  expect(plugin.saveData).not.toHaveBeenCalled();
+  if (expectedSave) {
+    expect(plugin.saveData).toHaveBeenCalledTimes(1);
+    expect(plugin.saveData).toHaveBeenCalledWith(expectedSave);
+  } else {
+    expect(plugin.saveData).not.toHaveBeenCalled();
+  }
   return plugin.settings;
 }
 
-it('repairs incomplete, retired and cross-provider selections without overwriting saved keys', async () => {
+it('migrates only provider-matched IDs without overwriting keys or unrecognized values', async () => {
   const model = getModelsByProvider('claude').find(m => !m.deprecated && m.id !== AI_PROVIDERS.claude.defaultModel)!.id;
   const ai = {
     provider: 'claude', temperature: 0, apiKeys: { claude: 'fixture', other: 'keep' },
     models: { claude: model, openai: model, gemini: 'gemini-2.0-flash', other: 'keep' },
   };
-  const settings = await loadSettings({ ai, retrieval: { topK: 2 } });
-  expect(settings.ai).toEqual({ ...ai, models: { ...DEFAULT_SETTINGS.ai.models, claude: model, other: 'keep' } });
+  const saved = { ai, retrieval: { topK: 2 }, other: ['retained'] };
+  const migrated = { ...ai, models: { ...ai.models, gemini: 'gemini-3.5-flash-lite' } };
+  const settings = await loadSettings(saved, { ...saved, ai: migrated });
+  expect(settings.ai).toEqual(migrated);
   expect(settings.retrieval).toEqual({ ...DEFAULT_SETTINGS.retrieval, topK: 2 });
   expect(ai.models.gemini).toBe('gemini-2.0-flash');
   expect((await loadSettings({ ai: { models: {} } })).ai.models).toEqual(DEFAULT_SETTINGS.ai.models);
@@ -73,15 +80,18 @@ for (const provider of [new OpenAIProvider(), new ClaudeProvider(), new GeminiPr
 
   it(id + ' sends the same shared model and parameters over JSON and SSE', async () => {
     const messages = [{ role: 'user' as const, content: 'question' }];
-    const json = id === 'openai' ? { choices: [{ message: { content: 'ok' } }] }
-      : id === 'claude' ? { content: [{ type: 'text', text: 'ok' }] }
-        : { candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
-    const event = id === 'openai' ? { choices: [{ delta: { content: 'ok' } }] }
-      : id === 'claude' ? { type: 'content_block_delta', delta: { text: 'ok' } } : json;
+    const json = id === 'openai' ? { choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }
+      : id === 'claude' ? { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] }
+        : { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }] };
+    const events = id === 'openai' ? [{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]
+      : id === 'claude' ? [
+        { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' },
+      ] : [json];
     vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json } as never);
     expect((await service.generateText(messages)).text).toBe('ok');
     const request = vi.mocked(requestUrl).mock.calls[0][0] as RequestInit & { url: string };
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('data: ' + JSON.stringify(event) + '\n\n'));
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')));
     vi.stubGlobal('fetch', fetchMock);
     const token = vi.fn();
     expect((await service.streamText(messages, token)).text).toBe('ok');
@@ -90,12 +100,23 @@ for (const provider of [new OpenAIProvider(), new ClaudeProvider(), new GeminiPr
     const body = JSON.parse(String(request.body));
     expect(init?.headers).toEqual(request.headers);
     expect(JSON.stringify(init?.headers)).toContain(key);
-    expect(JSON.parse(String(init?.body))).toEqual(id === 'gemini' ? body : { ...body, stream: true });
+    const streamBody = JSON.parse(String(init?.body));
+    expect(streamBody).toEqual(id === 'gemini' ? body : {
+      ...body, stream: true, ...(id === 'openai' ? { stream_options: { include_usage: true } } : {}),
+    });
     if (id === 'gemini') {
+      expect(body.generationConfig).toEqual({ maxOutputTokens: 4096 });
       expect(request.url).toBe(config.endpoint + '/models/' + config.defaultModel + ':generateContent');
       expect(url).toBe(config.endpoint + '/models/' + config.defaultModel + ':streamGenerateContent?alt=sse');
     } else {
       expect(body.model).toBe(config.defaultModel);
+      expect(body).not.toHaveProperty('temperature');
+      if (id === 'openai') {
+        expect(body).toMatchObject({ max_completion_tokens: 8192, reasoning_effort: 'none' });
+      } else {
+        expect(body).toMatchObject({ max_tokens: 4096, thinking: { type: 'adaptive' } });
+        expect(init?.headers).toMatchObject({ 'anthropic-version': '2026-10-21' });
+      }
       expect(url).toBe(config.endpoint + (id === 'openai' ? '/chat/completions' : '/messages'));
       expect(request.url).toBe(url);
     }
@@ -112,4 +133,38 @@ it('rejects a Gemini safety stop even after an earlier token', async () => {
   const result = await new GeminiProvider().streamText([], 'mock-only', vi.fn());
   expect(result).toMatchObject({ success: false, text: '' });
   expect(result.error).toContain('SAFETY');
+});
+
+it('starts on shared defaults and preserves migrated tiers and Grok none through restart', async () => {
+  expect((await loadSettings(null)).ai.models).toMatchObject({
+    claude: 'claude-haiku-5-5', openai: 'gpt-6-luna', gemini: 'gemini-3.5-flash-lite',
+  });
+  const saved = { ai: {
+    provider: 'openai', apiKeys: { openai: 'fixture', grok: 'unused' },
+    models: { openai: 'gpt-5.4-mini', claude: 'claude-sonnet-4-6', gemini: 'gemini-2.5-pro',
+      grok: 'grok-4-1-fast-non-reasoning', extra: 'keep' },
+  }, export: { outputFolder: 'other' } };
+  const migrated = { ...saved, ai: { ...saved.ai, grokReasoningEffort: 'none',
+    models: { openai: 'gpt-6.1-terra', claude: 'claude-sonnet-5-5', gemini: 'gemini-helium',
+      grok: 'grok-4.3', extra: 'keep' } } };
+  const first = await loadSettings(saved, migrated);
+  expect(first.ai).toMatchObject(migrated.ai);
+  const second = await loadSettings(JSON.parse(JSON.stringify(migrated)));
+  expect(second).toEqual(first);
+});
+
+it('keeps custom model IDs, encodes Gemini URLs and never sends the key in the URL', async () => {
+  const custom = 'custom/a?x=1';
+  const { ai } = await loadSettings({ ai: {
+    provider: 'gemini', models: { gemini: custom }, apiKeys: { gemini: 'fixture' },
+  } });
+  const service = new AIService(ai, new Map([['gemini', new GeminiProvider()]]));
+  vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: {
+    candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+  } } as never);
+  expect((await service.generateText([{ role: 'user', content: 'question' }])).success).toBe(true);
+  expect(vi.mocked(requestUrl).mock.calls[0][0]).toMatchObject({
+    url: AI_PROVIDERS.gemini.endpoint + '/models/' + encodeURIComponent(custom) + ':generateContent',
+    headers: { 'x-goog-api-key': 'fixture' },
+  });
 });

@@ -1,3 +1,5 @@
+import { assertCompatible } from '../../domain/entities/chunk-embedding';
+import type { EmbeddingProviderInfo } from '../../domain/interfaces/i-embedding-gateway';
 import type { IChunkRepository } from '../../domain/interfaces/i-chunk-repository';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
 
@@ -12,6 +14,7 @@ export interface ChunkSearchResult {
 }
 
 export interface ChunkSearchOptions {
+  model: EmbeddingProviderInfo;
   limit: number;
   threshold: number;
   targetFolder?: string;
@@ -27,14 +30,19 @@ export interface ChunkSearchOptions {
 export class ChunkSearchService {
   constructor(private readonly chunkRepository: IChunkRepository) {}
 
+  async checkModel(model: EmbeddingProviderInfo): Promise<void> {
+    assertCompatible(await this.chunkRepository.getIndex(), model);
+  }
+
   async search(
     queryVector: number[],
     options: ChunkSearchOptions
   ): Promise<ChunkSearchResult[]> {
+    if (queryVector.length !== options.model.dimensions) throw new Error('Invalid query dimensions');
     const includePath = (path: string) =>
       (options.targetFolder === undefined || path.startsWith(options.targetFolder + '/')) &&
       !options.excludeFolders?.some(folder => path.startsWith(folder + '/'));
-    const allChunks = await this.chunkRepository.findAll(includePath);
+    const allChunks = await this.chunkRepository.findAll(options.model, includePath);
 
     // Stale files may disagree with the index. BM25 must not revive incompatible vectors.
     const chunks = allChunks.filter(chunk =>

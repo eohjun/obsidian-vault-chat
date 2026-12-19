@@ -182,7 +182,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('Enable Chunk Search')
       .setDesc(
-        'Split notes into sections and search at section level for more precise results. Requires Vault Embeddings plugin.'
+        'Split notes into sections and search at section level for more precise results. Automatic updates require Auto-embed in Vault Embeddings.'
       )
       .addToggle((toggle) =>
         toggle
@@ -261,7 +261,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
 
       new Setting(containerEl)
         .setName('Build Chunk Index')
-        .setDesc('Build or update the chunk index for all notes')
+        .setDesc('Update the target folder. Legacy indexes and model changes require re-embedding the entire folder and may incur charges.')
         .addButton((button) =>
           button
             .setButtonText('Build Index')
@@ -271,7 +271,6 @@ export class VaultChatSettingTab extends PluginSettingTab {
               button.setButtonText('Building...');
               try {
                 await this.plugin.buildChunkIndex();
-                new Notice('Chunk index built successfully');
                 this.display(); // Refresh to update dashboard
               } catch (e) {
                 new Notice(`Failed to build chunk index: ${e}`);
@@ -287,7 +286,6 @@ export class VaultChatSettingTab extends PluginSettingTab {
             .setWarning()
             .onClick(async () => {
               await this.plugin.clearChunkIndex();
-              new Notice('Chunk index cleared');
               this.display(); // Refresh to update dashboard
             })
         );

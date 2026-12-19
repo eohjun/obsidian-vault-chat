@@ -9,6 +9,7 @@ import type { StreamCallback } from '../../domain/interfaces/i-ai-provider';
 import { AIService } from './ai-service';
 import { RerankService } from './rerank-service';
 import { ContextBuilder, NoteContent } from './context-builder';
+import { sameEmbeddingModel } from '../../domain/entities/chunk-embedding';
 import { ChunkSearchService } from './chunk-search-service';
 import { extractSectionContent } from './note-chunker';
 
@@ -219,11 +220,22 @@ export class ChatService {
   private async searchByChunks(
     query: string
   ): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
-    const queryVector = await this.embeddingGateway!.embedText(query);
+    const gateway = this.embeddingGateway!;
+    const info = gateway.getProviderInfo();
+    if (!info) throw new Error('Embedding model unavailable');
+    const model = { ...info };
+    await this.chunkSearchService!.checkModel(model);
+    const checkModel = () => {
+      if (!sameEmbeddingModel(gateway.getProviderInfo(), model)) throw new Error('Embedding model changed');
+    };
+    checkModel();
+    const queryVector = await gateway.embedText(query);
+    checkModel();
 
     const hybridEnabled = this.settings.retrieval.hybridSearch ?? false;
 
     const chunkResults = await this.chunkSearchService!.search(queryVector, {
+      model,
       limit: this.settings.retrieval.topKChunks ?? 15,
       threshold: this.settings.retrieval.similarityThreshold,
       targetFolder: this.settings.retrieval.targetFolder,

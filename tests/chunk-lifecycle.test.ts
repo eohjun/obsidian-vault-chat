@@ -1,0 +1,306 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TFile } from 'obsidian';
+import VaultChatPlugin from '../src/main';
+import { ChunkEmbeddingRepository } from '../src/adapters/storage/chunk-embedding-repository';
+
+const a = 'Notes/A.md';
+const b = 'Notes/B.md';
+const two = '## One\n' + 'word '.repeat(100) + '\n## Two\n' + 'word '.repeat(100);
+const roots: string[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true });
+});
+
+async function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'vault-chat-test-'));
+  roots.push(root);
+  const full = (path: string) => join(root, path);
+  const adapter = {
+    getFullPath: full,
+    exists: async (path: string) => existsSync(full(path)),
+    mkdir: async (path: string) => mkdirSync(full(path), { recursive: true }),
+    read: async (path: string) => readFileSync(full(path), 'utf8'),
+    write: vi.fn(async (path: string, value: string) => writeFileSync(full(path), value)),
+    remove: vi.fn(async (path: string) => unlinkSync(full(path))),
+  };
+  const snapshot = () => Object.fromEntries(readdirSync(full('mock/chunks')).map(
+    name => [name, readFileSync(full('mock/chunks/' + name), 'utf8')]
+  ));
+  const provider = { provider: 'local', model: 'one', dimensions: 2 };
+  const api = {
+    settings: { autoEmbed: true, excludedFolders: [] as string[] },
+    isConfigured: () => true, getProviderInfo: () => provider,
+    embedQuery: vi.fn(async (text: string) => [text.length, 0]),
+  };
+  const contents = new Map<string, string>([[a, 'alpha'], [b, 'beta']]);
+  const files = new Map([...contents.keys()].map(path => [path, Object.assign(new TFile(), {
+    path, basename: path.slice(6, -3), extension: 'md',
+  })]));
+  const handlers = new Map<string, (file: TFile, old?: string) => void>();
+  let ready!: () => void;
+  const plugin = Object.assign(new VaultChatPlugin({} as never, {} as never), {
+    app: {
+      plugins: { getPlugin: () => api },
+      workspace: { onLayoutReady: (cb: () => void) => { ready = cb; } },
+      vault: {
+        adapter, on: (name: string, cb: (file: TFile) => void) => handlers.set(name, cb),
+        getMarkdownFiles: () => [...files.values()],
+        getAbstractFileByPath: (path: string) => files.get(path),
+        cachedRead: (file: TFile) => contents.get(file.path) ?? null,
+      },
+    },
+    manifest: { dir: 'mock' },
+    loadData: async () => ({ retrieval: { chunkSearch: true, targetFolder: 'Notes' } }),
+    saveData: vi.fn(), registerEvent: vi.fn(), registerView: vi.fn(), addCommand: vi.fn(),
+    addRibbonIcon: vi.fn(), addSettingTab: vi.fn(),
+  });
+  await plugin.onload();
+  const service = plugin.chunkEmbeddingService!;
+  const repo = new ChunkEmbeddingRepository(plugin);
+  const emit = (name: string, path: string, old?: string) => handlers.get(name)?.(files.get(path)!, old);
+  return { plugin, api, provider, contents, files, adapter, snapshot, service, repo, emit, ready: () => ready() };
+}
+
+it('ignores startup creates, then debounces create and modify independently per path', async () => {
+  const { api, ready, emit, plugin, repo } = await fixture();
+  vi.useFakeTimers();
+  expect(plugin.registerEvent).not.toHaveBeenCalled();
+  emit('create', a);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  ready();
+  emit('create', a);
+  emit('modify', b);
+  emit('modify', a);
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await vi.waitFor(async () => expect(await repo.count()).toBe(2));
+  expect(api.embedQuery).toHaveBeenCalledTimes(2);
+  plugin.onunload();
+});
+
+it('keeps both concurrent updates and skips an identical queued update', async () => {
+  const { service, api, repo, provider } = await fixture();
+  await Promise.all([service.updateNote(a, 'A'), service.updateNote(b, 'B'), service.updateNote(a, 'A')]);
+  expect.soft(api.embedQuery).toHaveBeenCalledTimes(2);
+  expect((await repo.findAll(provider)).map(c => c.notePath).sort()).toEqual([a, b]);
+});
+
+it('preserves the previous index and vectors on embedding failure', async () => {
+  const { service, api, contents, snapshot } = await fixture();
+  await service.updateNote(a, 'A');
+  const before = snapshot();
+  contents.set(a, 'changed');
+  api.embedQuery.mockRejectedValueOnce(new Error('offline'));
+  await expect(service.updateNote(a, 'A')).rejects.toThrow('offline');
+  expect(snapshot()).toEqual(before);
+});
+
+it('requires autoEmbed at schedule and dispatch, respects exclusions and cancels pending work', async () => {
+  vi.useFakeTimers();
+  const { api, ready, emit, plugin, service } = await fixture();
+  const update = vi.spyOn(service, 'updateNote');
+  ready();
+  api.settings.autoEmbed = false;
+  emit('create', a);
+  api.settings.autoEmbed = true;
+  api.settings.excludedFolders = ['Notes'];
+  emit('modify', b);
+  api.settings.excludedFolders = [];
+  await vi.advanceTimersByTimeAsync(5000);
+  emit('modify', a);
+  api.settings.autoEmbed = false;
+  await vi.advanceTimersByTimeAsync(5000);
+  api.settings.autoEmbed = true;
+  emit('modify', a);
+  emit('delete', a);
+  emit('modify', b);
+  await plugin.clearChunkIndex();
+  emit('modify', b);
+  plugin.onunload();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(update).not.toHaveBeenCalled();
+  expect(api.embedQuery).not.toHaveBeenCalled();
+});
+
+it('does not install listeners if the layout becomes ready after unload', async () => {
+  const { ready, plugin } = await fixture();
+  plugin.onunload();
+  ready();
+  expect(plugin.registerEvent).not.toHaveBeenCalled();
+});
+
+it('orders a build, edit, deletion and clear without resurrecting notes', async () => {
+  const { repo, service, contents, provider, snapshot, api } = await fixture();
+  api.embedQuery.mockImplementationOnce(async () => {
+    contents.set(a, 'edited');
+    return [1, 0];
+  });
+  await Promise.all([
+    service.buildIndex('Notes', []),
+    service.updateNote(a, 'A'),
+    service.deleteNote(b),
+  ]);
+  expect((await repo.findAll(provider)).map(c => c.content)).toEqual(['# A\n\nedited']);
+  expect(await repo.count()).toBe(1);
+  expect(Object.keys(snapshot())).toHaveLength(2);
+  await Promise.all([service.updateStaleChunks('Notes', []), service.clearIndex()]);
+  expect(await repo.count()).toBe(0);
+  expect(Object.keys(snapshot())).toEqual(['index.json']);
+});
+
+it('rolls back partial chunk writes, failed index swaps and failed deletion, then continues', async () => {
+  const { service, contents, snapshot, adapter, repo } = await fixture();
+  await service.updateNote(a, 'A');
+  const before = snapshot();
+  contents.set(a, two);
+  const write = adapter.write.getMockImplementation()!;
+  adapter.write.mockImplementationOnce(write).mockImplementationOnce(async (path, value) => {
+    await write(path, value.slice(0, 5));
+    throw new Error('disk full');
+  });
+  await expect(service.updateNote(a, 'A')).rejects.toThrow('disk full');
+  expect(snapshot()).toEqual(before);
+  const full = adapter.getFullPath;
+  adapter.getFullPath = path => full(path.endsWith('.tmp') ? 'missing' : path);
+  await expect(service.updateNote(a, 'A')).rejects.toThrow();
+  await expect(service.deleteNote(a)).rejects.toThrow();
+  await expect(service.clearIndex()).rejects.toThrow();
+  expect(snapshot()).toEqual(before);
+  adapter.getFullPath = full;
+  await service.updateNote(a, 'A');
+  expect(await repo.count()).toBe(2);
+  expect(Object.keys(snapshot())).toHaveLength(3);
+});
+
+it('keeps the committed replacement if garbage collection fails', async () => {
+  const { service, contents, adapter, repo, provider } = await fixture();
+  await service.updateNote(a, 'A');
+  contents.set(a, 'replacement');
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    adapter.remove.mockRejectedValueOnce(new Error('locked'));
+    await service.updateNote(a, 'A');
+    expect(warning).toHaveBeenCalledOnce();
+    expect((await repo.findAll(provider)).map(c => c.content)).toEqual(['# A\n\nreplacement']);
+  } finally {
+    warning.mockRestore();
+  }
+});
+
+it('handles rename locally with autoEmbed off and preserves the original on failed moves', async () => {
+  const { service, emit, ready, repo, api, provider, adapter, snapshot } = await fixture();
+  await service.updateNote(a, 'A');
+  const before = snapshot();
+  adapter.write.mockRejectedValueOnce(new Error('disk full'));
+  await expect(service.renameNote(a, b, 'B')).rejects.toThrow('disk full');
+  expect(snapshot()).toEqual(before);
+  api.settings.autoEmbed = false;
+  ready();
+  emit('rename', b, a);
+  await service.deleteNote(a);
+  expect((await repo.findAll(provider)).map(c => c.notePath)).toEqual([b]);
+  emit('delete', b);
+  await service.deleteNote(a);
+  expect(await repo.count()).toBe(0);
+  expect(api.embedQuery).toHaveBeenCalledOnce();
+});
+
+it.each(['model', 'provider', 'legacy'])('blocks incompatible %s writes and reads until successful explicit rebuild', async kind => {
+  const { service, api, provider, adapter, snapshot, repo } = await fixture();
+  await service.buildIndex('Notes', []);
+  if (kind === 'legacy') {
+    const index = await repo.getIndex();
+    delete index.provider;
+    delete index.model;
+    index.version = '1.0.0';
+    await adapter.write('mock/chunks/index.json', JSON.stringify(index));
+  } else if (kind === 'model') provider.model = 'two';
+  else provider.provider = 'other';
+  const before = snapshot();
+  api.embedQuery.mockClear();
+  await expect(service.updateNote(a, 'A')).rejects.toThrow('Build Chunk Index');
+  await expect(service.updateStaleChunks('Notes', [])).rejects.toThrow('Build Chunk Index');
+  await expect(repo.findAll(provider)).rejects.toThrow('Build Chunk Index');
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  api.embedQuery.mockResolvedValueOnce([1, 0]).mockRejectedValueOnce(new Error('offline'));
+  await expect(service.buildIndex('Notes', [])).rejects.toThrow('offline');
+  expect(snapshot()).toEqual(before);
+  expect(await service.buildIndex('Notes', [])).toMatchObject({ embedded: 2 });
+  expect(await repo.getIndex()).toMatchObject({ ...provider, totalChunks: 2 });
+  expect(await repo.findAll(provider)).toHaveLength(2);
+  expect(Object.keys(snapshot())).toHaveLength(3);
+  expect(await service.updateStaleChunks('Notes', [])).toMatchObject({ skipped: 2 });
+});
+
+it('rejects model changes during embedding and invalid vectors before publication', async () => {
+  const { service, provider, api, contents, snapshot } = await fixture();
+  await service.updateNote(a, 'A');
+  const before = snapshot();
+  contents.set(a, two);
+  api.embedQuery.mockImplementationOnce(async () => {
+    provider.model = 'two';
+    return [1, 0];
+  });
+  await expect(service.updateNote(a, 'A')).rejects.toThrow('model changed');
+  provider.model = 'one';
+  for (const result of [[0], [NaN, 1]]) {
+    api.embedQuery.mockResolvedValueOnce(result);
+    await expect(service.updateNote(a, 'A')).rejects.toThrow('Invalid embedding');
+  }
+  contents.delete(a);
+  await expect(service.buildIndex('Notes', [])).rejects.toThrow('read note');
+  expect(snapshot()).toEqual(before);
+});
+
+it('stops in-flight and queued work on unload, including during index staging', async () => {
+  for (const phase of ['embedding', 'swap']) {
+    const { plugin, service, api, contents, snapshot, adapter } = await fixture();
+    await service.updateNote(a, 'A');
+    const before = snapshot();
+    contents.set(a, two);
+    api.embedQuery.mockClear();
+    if (phase === 'embedding') {
+      api.embedQuery.mockImplementationOnce(async () => {
+        plugin.onunload();
+        return [1, 0];
+      });
+    } else {
+      const write = adapter.write.getMockImplementation()!;
+      adapter.write.mockImplementation(async (path, value) => {
+        await write(path, value);
+        if (path.endsWith('.tmp')) plugin.onunload();
+      });
+    }
+    const active = service.updateNote(a, 'A');
+    const queued = service.updateNote(b, 'B');
+    await expect(active).rejects.toThrow('stopped');
+    await expect(queued).rejects.toThrow('stopped');
+    expect(api.embedQuery).toHaveBeenCalledTimes(phase === 'embedding' ? 1 : 2);
+    expect(snapshot()).toEqual(before);
+  }
+});
+
+it('rechecks automatic permission between sections and when queued work starts', async () => {
+  const { service, api, contents, snapshot } = await fixture();
+  await service.updateNote(a, 'A');
+  const before = snapshot();
+  contents.set(a, two);
+  api.embedQuery.mockClear().mockImplementationOnce(async () => {
+    api.settings.autoEmbed = false;
+    return [1, 0];
+  });
+  const allowed = () => api.settings.autoEmbed;
+  const results = await Promise.allSettled([
+    service.updateNote(a, 'A', allowed),
+    service.updateNote(b, 'B', allowed),
+  ]);
+  expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+  expect(api.embedQuery).toHaveBeenCalledOnce();
+  expect(snapshot()).toEqual(before);
+});

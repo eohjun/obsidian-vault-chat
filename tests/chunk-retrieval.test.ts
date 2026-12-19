@@ -5,6 +5,7 @@ import { ChunkSearchService } from '../src/core/application/services/chunk-searc
 import { ChatService } from '../src/core/application/services/chat-service';
 import { mergeSettings } from '../src/settings';
 
+const model = { provider: 'local', model: 'one', dimensions: 2 };
 function fixture(ids?: string[]) {
   const notes = {
     inside: { path: 'Notes/sub/a.md', chunkIds: ids ?? ['first', 'second', 'missing', 'wrong', 'stale'] },
@@ -17,7 +18,7 @@ function fixture(ids?: string[]) {
   const adapter = {
     exists: async (path: string) => !path.endsWith('/missing.json'),
     read: async (path: string) => {
-      if (path.endsWith('/index.json')) return JSON.stringify({ notes });
+      if (path.endsWith('/index.json')) return JSON.stringify({ notes, ...model });
       const chunkId = path.split('/').pop()!.replace('.json', '');
       reads.push(chunkId);
       peak = Math.max(++active, peak);
@@ -41,6 +42,7 @@ function fixture(ids?: string[]) {
 it('prunes index paths before I/O and excludes incompatible vectors before hybrid scoring', async () => {
   const { service, reads, peak } = fixture();
   const results = await service.search([1, 0], {
+    model,
     targetFolder: 'Notes', excludeFolders: ['Notes/private'], limit: 10, threshold: 0,
     hybridSearch: true, queryText: 'keyword',
   });
@@ -61,7 +63,7 @@ it('reads each source note once per chat turn while retaining both sections', as
     {} as never,
     { deleteOldest: vi.fn(), save: vi.fn() } as never,
     settings, service,
-    { isAvailable: () => true, embedText: async () => [1, 0], getProviderInfo: () => null },
+    { isAvailable: () => true, embedText: async () => [1, 0], getProviderInfo: () => model },
   );
   for (const n of [1, 2]) {
     const message = await chat.sendMessage('question');
@@ -76,8 +78,26 @@ it('bounds concurrent chunk reads and preserves tie order across batches', async
   const ids = Array.from({ length: 35 }, (_, i) => String(i));
   const { service, peak } = fixture(ids);
   const results = await service.search([1, 0], {
+    model,
     targetFolder: 'Notes/sub', limit: 17, threshold: 0.5,
   });
   expect(peak()).toBe(8);
   expect(results.map(r => r.chunkId)).toEqual(ids.slice(0, 17));
+});
+
+it('blocks chat before query embedding when the stored model differs at equal dimensions', async () => {
+  const { service, reads } = fixture();
+  const settings = mergeSettings(null);
+  settings.retrieval.chunkSearch = true;
+  const embedText = vi.fn(async () => [1, 0]);
+  const chat = new ChatService(
+    { readNote: vi.fn() }, {} as never, {} as never,
+    { deleteOldest: vi.fn(), save: vi.fn() } as never,
+    settings, service,
+    { isAvailable: () => true, embedText, getProviderInfo: () => ({ ...model, model: 'two' }) },
+  );
+  await expect(chat.sendMessage('question')).rejects.toThrow('Build Chunk Index');
+  await expect(chat.sendMessageStreaming('question', vi.fn())).rejects.toThrow('Build Chunk Index');
+  expect(embedText).not.toHaveBeenCalled();
+  expect(reads).toEqual([]);
 });

@@ -1,4 +1,4 @@
-import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile, debounce } from 'obsidian';
+import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile } from 'obsidian';
 import { ProgressModal } from './ui/progress-modal';
 import { VaultChatSettings, mergeSettings, migrateSettings } from './settings';
 import { AIService } from './core/application/services/ai-service';
@@ -46,9 +46,13 @@ export default class VaultChatPlugin extends Plugin {
   private chunkRepository?: ChunkEmbeddingRepository;
   private noteFileProvider?: ObsidianNoteFileProvider;
 
+  private unloaded = false;
+  private pending = new Map<string, ReturnType<typeof setTimeout>>();
+
   async onload(): Promise<void> {
     // 1. Settings
     await this.loadSettings();
+    if (this.unloaded) return;
 
     // 2. Services
     const providers = new Map();
@@ -66,6 +70,7 @@ export default class VaultChatPlugin extends Plugin {
     this.embeddingGateway = new VaultEmbeddingsGateway(this.app);
     this.chunkRepository = new ChunkEmbeddingRepository(this);
     await this.chunkRepository.initialize();
+    if (this.unloaded) return;
 
     this.chunkSearchService = new ChunkSearchService(this.chunkRepository);
     this.noteFileProvider = new ObsidianNoteFileProvider(this.app);
@@ -125,7 +130,7 @@ export default class VaultChatPlugin extends Plugin {
     this.addCommand({
       id: 'update-stale-chunks',
       name: 'Update Stale Chunks',
-      callback: () => this.buildChunkIndex(),
+      callback: () => this.buildChunkIndex(true),
     });
 
     this.addCommand({
@@ -143,11 +148,17 @@ export default class VaultChatPlugin extends Plugin {
     this.addSettingTab(new VaultChatSettingTab(this.app, this));
 
     // 9. Vault events for incremental chunk updates
-    this.registerVaultEvents();
+    // During startup Obsidian emits create for files already in the vault.
+    this.app.workspace.onLayoutReady(() => {
+      if (!this.unloaded) this.registerVaultEvents();
+    });
   }
 
   onunload(): void {
-    this.aiService.abort();
+    this.unloaded = true;
+    this.cancelPending();
+    this.chunkEmbeddingService?.dispose();
+    this.aiService?.abort();
   }
 
   async loadSettings(): Promise<void> {
@@ -179,7 +190,7 @@ export default class VaultChatPlugin extends Plugin {
     return { ...stats, notesInTargetFolder: notesInFolder };
   }
 
-  async buildChunkIndex(): Promise<void> {
+  async buildChunkIndex(staleOnly = false): Promise<void> {
     if (!this.chunkEmbeddingService) {
       new Notice('Chunk embedding service not initialized');
       return;
@@ -189,7 +200,8 @@ export default class VaultChatPlugin extends Plugin {
     modal.open();
 
     try {
-      const result = await this.chunkEmbeddingService.buildIndex(
+      const method = staleOnly ? 'updateStaleChunks' : 'buildIndex';
+      const result = await this.chunkEmbeddingService[method](
         this.settings.retrieval.targetFolder,
         [],
         (progress) => {
@@ -216,99 +228,57 @@ export default class VaultChatPlugin extends Plugin {
   }
 
   private registerVaultEvents(): void {
-    // Debounce modify events (5s) to avoid re-embedding during rapid edits
-    const debouncedModify = debounce(
-      (file: TAbstractFile) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          this.onNoteModified(file);
-        }
-      },
-      5000,
-      true
-    );
-
-    this.registerEvent(
-      this.app.vault.on('modify', debouncedModify)
-    );
-
-    this.registerEvent(
-      this.app.vault.on('delete', (file) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          this.onNoteDeleted(file);
-        }
-      })
-    );
-
-    this.registerEvent(
-      this.app.vault.on('rename', (file, oldPath) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          this.onNoteRenamed(file, oldPath);
-        }
-      })
-    );
-
-    this.registerEvent(
-      this.app.vault.on('create', (file) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          this.onNoteModified(file);
-        }
-      })
-    );
+    const vault = this.app.vault;
+    const schedule = (file: TAbstractFile) => {
+      if (!(file instanceof TFile) || file.extension !== 'md') return;
+      const { path, basename } = file;
+      this.cancelPending(path);
+      const allowed = () => !this.unloaded && this.settings.retrieval.chunkSearch &&
+        this.isInTargetFolder(path) && vault.getAbstractFileByPath(path) === file &&
+        !!this.embeddingGateway?.canAutoEmbed(path);
+      if (!allowed()) return;
+      const timer = setTimeout(() => {
+        this.pending.delete(path);
+        if (!allowed()) return;
+        void this.chunkEmbeddingService!.updateNote(path, basename, allowed).catch(() => {
+          if (allowed()) console.warn('Vault Chat: automatic chunk update failed. Check the embedding model and index.');
+        });
+      }, 5000);
+      this.pending.set(path, timer);
+    };
+    this.registerEvent(vault.on('create', schedule));
+    this.registerEvent(vault.on('modify', schedule));
+    this.registerEvent(vault.on('delete', file => {
+      if (file instanceof TFile) this.moveOrRemove(file.path);
+    }));
+    this.registerEvent(vault.on('rename', (file, oldPath) => {
+      if (!(file instanceof TFile)) return;
+      this.moveOrRemove(oldPath, file);
+      schedule(file);
+    }));
   }
 
-  private async onNoteModified(file: TFile): Promise<void> {
-    if (!this.shouldAutoUpdateChunks()) return;
-    if (!this.isInTargetFolder(file.path)) return;
-
-    try {
-      const result = await this.chunkEmbeddingService!.updateNote(
-        file.path,
-        file.basename
-      );
-      if (!result.skipped) {
-        console.log(`Chunk auto-update: ${file.basename} → ${result.embedded} chunks`);
-      }
-    } catch (err) {
-      console.error(`Chunk auto-update failed for ${file.path}:`, err);
+  private cancelPending(path?: string): void {
+    if (path !== undefined) {
+      clearTimeout(this.pending.get(path));
+      this.pending.delete(path);
+      return;
     }
+    this.pending.forEach(timer => clearTimeout(timer));
+    this.pending.clear();
   }
 
-  private async onNoteDeleted(file: TFile): Promise<void> {
-    if (!this.shouldAutoUpdateChunks()) return;
-    if (!this.isInTargetFolder(file.path)) return;
-
-    try {
-      await this.chunkEmbeddingService!.deleteNote(file.path);
-      console.log(`Chunk auto-delete: ${file.basename}`);
-    } catch (err) {
-      console.error(`Chunk delete failed for ${file.path}:`, err);
-    }
-  }
-
-  private async onNoteRenamed(file: TFile, oldPath: string): Promise<void> {
-    if (!this.shouldAutoUpdateChunks()) return;
-
-    try {
-      // Delete chunks for old path
-      if (this.isInTargetFolder(oldPath)) {
-        await this.chunkEmbeddingService!.deleteNote(oldPath);
-      }
-
-      // Re-embed under new path if still in target folder
-      if (this.isInTargetFolder(file.path)) {
-        await this.chunkEmbeddingService!.updateNote(file.path, file.basename);
-      }
-    } catch (err) {
-      console.error(`Chunk rename update failed for ${file.path}:`, err);
-    }
-  }
-
-  private shouldAutoUpdateChunks(): boolean {
-    return (
-      !!this.settings.retrieval.chunkSearch &&
-      !!this.chunkEmbeddingService &&
-      !!this.embeddingGateway?.isAvailable()
-    );
+  private moveOrRemove(path: string, file?: TFile): void {
+    this.cancelPending(path);
+    if (this.unloaded || !this.settings.retrieval.chunkSearch ||
+        !path.endsWith('.md') || !this.isInTargetFolder(path)) return;
+    const service = this.chunkEmbeddingService!;
+    const operation = file?.extension === 'md' && this.isInTargetFolder(file.path)
+      ? service.renameNote(path, file.path, file.basename)
+      : service.deleteNote(path);
+    void operation.catch(() => {
+      if (!this.unloaded) new Notice('Vault Chat could not update the chunk index after a move or deletion.');
+    });
   }
 
   private isInTargetFolder(path: string): boolean {
@@ -317,8 +287,13 @@ export default class VaultChatPlugin extends Plugin {
 
   async clearChunkIndex(): Promise<void> {
     if (!this.chunkEmbeddingService) return;
-    await this.chunkEmbeddingService.clearIndex();
-    new Notice('Chunk index cleared');
+    this.cancelPending();
+    try {
+      await this.chunkEmbeddingService.clearIndex();
+      new Notice('Chunk index cleared');
+    } catch {
+      new Notice('Could not clear the chunk index.');
+    }
   }
 
   private async activateView(): Promise<void> {

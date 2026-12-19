@@ -1,6 +1,8 @@
-import { Plugin, normalizePath } from 'obsidian';
+import { renameSync } from 'fs';
+import type { EmbeddingProviderInfo } from '../../core/domain/interfaces/i-embedding-gateway';
+import { FileSystemAdapter, Plugin, normalizePath } from 'obsidian';
 import type { ChunkEmbedding, ChunkIndex } from '../../core/domain/entities/chunk-embedding';
-import { createEmptyChunkIndex } from '../../core/domain/entities/chunk-embedding';
+import { assertCompatible, createEmptyChunkIndex } from '../../core/domain/entities/chunk-embedding';
 import type { IChunkRepository } from '../../core/domain/interfaces/i-chunk-repository';
 
 const CHUNKS_FOLDER = 'chunks';
@@ -20,11 +22,6 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     if (!(await adapter.exists(this.basePath))) {
       await adapter.mkdir(this.basePath);
     }
-    // Ensure index exists
-    const indexPath = normalizePath(`${this.basePath}/${INDEX_FILE}`);
-    if (!(await adapter.exists(indexPath))) {
-      await adapter.write(indexPath, JSON.stringify(createEmptyChunkIndex(), null, 2));
-    }
   }
 
   async save(chunk: ChunkEmbedding): Promise<void> {
@@ -33,12 +30,6 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
       filePath,
       JSON.stringify(chunk)
     );
-  }
-
-  async saveBatch(chunks: ChunkEmbedding[]): Promise<void> {
-    for (const chunk of chunks) {
-      await this.save(chunk);
-    }
   }
 
   async findByChunkId(chunkId: string): Promise<ChunkEmbedding | null> {
@@ -62,8 +53,9 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     return results;
   }
 
-  async findAll(includePath?: (path: string) => boolean): Promise<ChunkEmbedding[]> {
+  async findAll(expected: EmbeddingProviderInfo, includePath?: (path: string) => boolean): Promise<ChunkEmbedding[]> {
     const index = await this.getIndex();
+    assertCompatible(index, expected);
     const ids: string[] = [];
     for (const entry of Object.values(index.notes)) {
       if (!includePath || includePath(entry.path)) ids.push(...entry.chunkIds);
@@ -91,23 +83,6 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     }
   }
 
-  async deleteByNoteId(noteId: string): Promise<void> {
-    const index = await this.getIndex();
-    const entry = index.notes[noteId];
-    if (!entry) return;
-
-    for (const chunkId of entry.chunkIds) {
-      await this.delete(chunkId);
-    }
-
-    delete index.notes[noteId];
-    index.totalChunks = Object.values(index.notes).reduce(
-      (sum, n) => sum + n.chunkIds.length,
-      0
-    );
-    await this.updateIndex(index);
-  }
-
   async getIndex(): Promise<ChunkIndex> {
     const indexPath = normalizePath(`${this.basePath}/${INDEX_FILE}`);
     const adapter = this.plugin.app.vault.adapter;
@@ -120,22 +95,19 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     return JSON.parse(content) as ChunkIndex;
   }
 
-  async updateIndex(index: ChunkIndex): Promise<void> {
+  async updateIndex(index: ChunkIndex, beforeCommit: () => void): Promise<void> {
+    const adapter = this.plugin.app.vault.adapter as FileSystemAdapter;
     const indexPath = normalizePath(`${this.basePath}/${INDEX_FILE}`);
-    await this.plugin.app.vault.adapter.write(
-      indexPath,
-      JSON.stringify(index, null, 2)
-    );
-  }
-
-  async clear(): Promise<void> {
-    const index = await this.getIndex();
-    for (const entry of Object.values(index.notes)) {
-      for (const chunkId of entry.chunkIds) {
-        await this.delete(chunkId);
-      }
+    const temp = `${indexPath}.${crypto.randomUUID()}.tmp`;
+    try {
+      await adapter.write(temp, JSON.stringify(index, null, 2));
+      // Desktop only. Keep the unload check and atomic replacement in one JS turn.
+      beforeCommit();
+      renameSync(adapter.getFullPath(temp), adapter.getFullPath(indexPath));
+    } catch (error) {
+      if (await adapter.exists(temp)) await adapter.remove(temp);
+      throw error;
     }
-    await this.updateIndex(createEmptyChunkIndex());
   }
 
   async count(): Promise<number> {
@@ -144,6 +116,9 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
   }
 
   private chunkPath(chunkId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(chunkId) || chunkId.toLowerCase() === 'index') {
+      throw new Error('Invalid chunk ID');
+    }
     return normalizePath(`${this.basePath}/${chunkId}.json`);
   }
 }

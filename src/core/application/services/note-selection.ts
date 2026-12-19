@@ -3,22 +3,26 @@ import type { IVaultReader, NoteMetadata } from '../../domain/interfaces/i-vault
 
 export interface Candidate extends SourceNote {
   via: MatchKind;
+  subject?: boolean;
 }
 
-function isFollowUp(text: string): boolean {
+function intent(text: string): 'new' | 'follow' | 'compare' {
   const question = text.trim().replace(/[?.!？]+$/, '').trim().replace(/^(?:그럼|그러면|그리고)\s+/, '');
-  if (question.includes('[[') || /(?:말고|대신|다른 주제|새 주제)/.test(question)) return false;
-  // A demonstrative can modify a noun phrase, not just a single noun.
-  if (/^(?:그|이|그런|해당|앞서 말한|위)\s+[가-힣\s]+$/u.test(question)) return true;
+  if (/(?:말고|대신|다른 주제|새 주제|^(?:그|이)\s*외에)/.test(question)) return 'new';
+  const refersBack = /^(?:그|이|그런|해당|앞서 말한|위)\s+/.test(question);
+  if (refersBack && /(?:에도|에서도|와도|과도|비슷|유사|비교|차이|같은|다른)/.test(question)) return 'compare';
+  if (question.includes('[[')) return 'new';
+  if (refersBack && /^[가-힣\s]+$/u.test(question)) return 'follow';
   return /^(?:(?:그럼|그러면|그리고)\s*)?(?:(?:그|이|해당|위)\s*)?(?:기능|사용법|장단점|단점|장점|가격|비용|예시|용도|원리|한계|차이점|이유|위험|방법|문제점|근거|출처|것|부분|거)(?:은|는|이|가|을|를|에 대해)?(?:\s*(?:뭐야|뭔데|어때|어떤데|알려줘|설명해줘|더 알려줘))?$/u.test(question) ||
-    /^(?:더 자세히|자세히 설명해줘|어떻게 (?:써|사용해|작동해)|왜|예를 들어|그게 뭐야|tell me more|how does it work|what about (?:it|its .+|that feature))$/i.test(question);
+    /^(?:더 자세히|자세히 설명해줘|어떻게 (?:써|사용해|작동해)|왜|예를 들어|그게 뭐야|tell me more|how does it work|what about (?:it|its .+|that feature))$/i.test(question) ? 'follow' : 'new';
 }
 
-export function previousTopic(query: string, history: ChatMessage[], turns: number, folder: string): ChatMessage | undefined {
-  if (turns <= 0 || !isFollowUp(query)) return;
+export function previousTopic(query: string, history: ChatMessage[], turns: number, folder: string) {
+  const kind = intent(query);
+  if (turns <= 0 || kind === 'new') return;
   for (const msg of history.slice(-turns * 2).reverse()) {
     if (msg.search && msg.search.folder !== folder) return;
-    if (msg.role === 'user' && !isFollowUp(msg.content)) return msg;
+    if (msg.role === 'user' && intent(msg.content) !== 'follow') return { message: msg, compare: kind === 'compare' };
   }
 }
 
@@ -36,7 +40,10 @@ function words(text: string): string[] {
 
 export function queryHints(query: string) {
   const targets = new Set<string>();
-  const subject = query.split(/\s+(?:말고|대신)\s+/).pop()!;
+  let subject = query.split(/\s+(?:말고|대신)\s+/).pop()!.replace(/^(?:그|이)\s*외에\s*/, '');
+  if (intent(query) === 'compare') {
+    subject = subject.replace(/^(?:그|이|해당)\s+[가-힣]+(?:은|는|과|와)\s+(?:(?:비슷한|유사한|같은|다른)\s+)?/, '');
+  }
   const text = subject.replace(/\[\[([^\]\n]+)\]\]/g, (_, inside: string) => {
     const target = inside.split(/[|#]/)[0].trim().replace(/\.md$/i, '').normalize('NFC').toLowerCase();
     if (target) targets.add(target);
@@ -45,7 +52,7 @@ export function queryHints(query: string) {
   const terms = new Set<string>();
   for (const word of words(text)) {
     if (noise.has(word)) continue;
-    const stem = word.replace(/^(.+?)(?:에서는|에서|에게|으로|이란|이랑|이나|로|에|은|는|을|를|과|와|이|가|도|란|의)$/u, '$1');
+    const stem = word.replace(/^(.+?)(?:에서도|에서는|에도|에서|에게|으로|이란|이랑|이나|와도|과도|로|에|은|는|을|를|과|와|이|가|도|란|의)$/u, '$1');
     // A Korean name can itself end in what looks like a particle.
     if (stem !== word && /^[가-힣]+$/.test(word)) terms.add(word);
     if (!noise.has(stem)) terms.add(stem);
@@ -85,25 +92,34 @@ function match(note: NoteMetadata, { terms, targets }: QueryHints) {
 
 export async function selectCandidates(
   reader: IVaultReader, allowed: (path: string) => boolean, hints: QueryHints,
-  vectors: Candidate[], limit: number, alpha: number
+  vectors: Candidate[], limit: number, alpha: number, previous?: QueryHints
 ): Promise<Candidate[]> {
-  if ((!hints.terms.length && !hints.targets.size) || !reader.metadata) return vectors.slice(0, limit);
-  const hits: NonNullable<ReturnType<typeof match>>[] = [];
+  if ((!hints.terms.length && !hints.targets.size && !previous) || !reader.metadata) return vectors.slice(0, limit);
+  type Hit = NonNullable<ReturnType<typeof match>>;
+  const priority = { title: 2, alias: 1, keyword: 0 };
+  const rank = (a: Hit, b: Hit) => Number(b.explicit) - Number(a.explicit) || b.count - a.count ||
+    a.first - b.first || Number(b.whole) - Number(a.whole) || priority[b.via] - priority[a.via];
+  const hits: Hit[] = [];
+  let prior: Hit | undefined;
   for await (const note of reader.metadata(allowed)) {
     if (!allowed(note.path)) continue;
     const hit = match(note, hints);
     if (hit) hits.push(hit);
+    const earlier = previous && match(note, previous);
+    if (earlier && (!prior || rank(earlier, prior) < 0)) prior = earlier;
   }
-  if (!hits.length) return vectors.slice(0, limit);
 
-  // Reserve one place for the best subject, even without a vector. Request
-  // modifiers need not occur in the file name. Break ties by the earliest term.
-  const priority = { title: 2, alias: 1, keyword: 0 };
-  hits.sort((a, b) => Number(b.explicit) - Number(a.explicit) || b.count - a.count ||
-    a.first - b.first || Number(b.whole) - Number(a.whole) || priority[b.via] - priority[a.via]);
-  const [best, ...others] = hits.map(hit => hit.candidate);
+  // A comparison needs both subjects. Resolve both in one metadata scan.
+  hits.sort(rank);
+  const subjects = [hits[0], prior].filter((hit): hit is Hit => !!hit);
+  if (!subjects.length) return vectors.slice(0, limit);
+  const pinned = new Map<string, Candidate>();
+  for (const { candidate } of subjects) {
+    if (!pinned.has(candidate.notePath)) pinned.set(candidate.notePath, { ...candidate, subject: true });
+  }
+  const others = hits.map(h => h.candidate).filter(c => !pinned.has(c.notePath));
   const byPath = new Map(others.map(hit => [hit.notePath, hit]));
-  const ranked = vectors.filter(v => v.notePath !== best.notePath).map(candidate => ({
+  const ranked = vectors.filter(v => !pinned.has(v.notePath)).map(candidate => ({
     candidate, score: alpha * candidate.similarity + (1 - alpha) * (byPath.get(candidate.notePath)?.similarity ?? 0),
   }));
   const indexed = new Set(vectors.map(v => v.notePath));
@@ -111,5 +127,5 @@ export async function selectCandidates(
     if (!indexed.has(candidate.notePath)) ranked.push({ candidate, score: (1 - alpha) * candidate.similarity });
   }
   ranked.sort((a, b) => b.score - a.score);
-  return [best, ...ranked.map(item => item.candidate)].slice(0, limit);
+  return [...pinned.values(), ...ranked.map(item => item.candidate)].slice(0, limit);
 }

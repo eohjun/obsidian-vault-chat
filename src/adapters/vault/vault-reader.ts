@@ -48,19 +48,28 @@ export class VaultReader implements IVaultReader {
     }
   }
 
-  linkedNotes(path: string, allowed: (path: string) => boolean): NoteFile[] {
+  async *linkedNotes(path: string, allowed: (path: string) => boolean): AsyncIterable<NoteFile> {
     const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || file.path !== path || !allowed(path)) return [];
+    if (!(file instanceof TFile) || file.path !== path || !allowed(path)) return;
     const cache = this.app.metadataCache?.getFileCache(file);
-    const matches = new Map<string, NoteFile>();
-    for (const link of (cache?.links ?? []).slice(0, 32)) {
-      const target = link.link.split('#')[0];
-      if (!target) continue;
-      const dest = this.app.metadataCache.getFirstLinkpathDest(target, path);
-      if (dest && dest.path !== path && allowed(dest.path)) {
-        matches.set(dest.path, { path: dest.path, basename: dest.basename });
+    if (!cache) return;
+    const targets = new Set<string>();
+    const seen = new Set([path]);
+    let scanned = 0;
+    for (const links of [cache.links, cache.frontmatterLinks, cache.embeds]) {
+      for (const link of links ?? []) {
+        if (++scanned % 128 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (file.path !== path || !allowed(path)) return;
+        }
+        const target = link.link.split('#')[0];
+        if (!target || targets.has(target)) continue;
+        targets.add(target);
+        const dest = this.app.metadataCache.getFirstLinkpathDest(target, path);
+        if (!dest || seen.has(dest.path) || !allowed(dest.path)) continue;
+        seen.add(dest.path);
+        yield { path: dest.path, basename: dest.basename };
       }
     }
-    return [...matches.values()];
   }
 }

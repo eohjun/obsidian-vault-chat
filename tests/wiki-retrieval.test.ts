@@ -430,3 +430,100 @@ it.each(['01_Wiki', '01_Wiki/'])('shows zero vector candidates separately from l
   }
   expect(calls[0][1].content).toContain('CURRENT DUET');
 });
+
+it.each([
+  ['그 외에 제텔카스텐 노트는?', '제텔카스텐', false],
+  ['이 개념과 비슷한 회고 노트 찾아줘', '회고', true],
+  ['그 기능은 Codex에도 있어?', 'Codex', true],
+  ['그 기능은 Atlas에서도 지원해?', 'Atlas', true],
+] as const)('uses the current subject and keeps the previous one only for comparisons in %s', async (query, name, compare) => {
+  const { chat, plugin, api, calls, add, getFileCache } = await crowdedFolder();
+  const target = add(name === 'Atlas' ? 'Alias target' : name, 'CURRENT SUBJECT');
+  if (name === 'Atlas') {
+    const original = getFileCache.getMockImplementation()!;
+    getFileCache.mockImplementation(file => file.path === target
+      ? { frontmatter: { aliases: ['Atlas'] }, links: [] } : original(file));
+  }
+  plugin.settings.retrieval.topK = 2;
+  await chat.sendMessage(question);
+  const answer = await chat.sendMessageStreaming(query, vi.fn());
+  expect(answer.sources[0].notePath).toBe(target);
+  expect(calls[1][1].content).toContain('CURRENT SUBJECT');
+  expect(calls[1][1].content.includes('CURRENT DUET')).toBe(compare);
+  expect(answer.search?.followUp).toBe(compare);
+  expect(api.searchSimilar).toHaveBeenCalledTimes(2);
+  expect(api.searchSimilar.mock.calls[1][0].includes('Duet')).toBe(compare);
+  expect(api.embedQuery).not.toHaveBeenCalled();
+});
+
+it.each(['links', 'frontmatterLinks', 'embeds'])('ranks late %s targets after deduplication within two extra reads', async kind => {
+  const { chat, plugin, getFileCache, cachedRead, add } = await crowdedFolder();
+  plugin.settings.retrieval.topK = 1;
+  const early = Array.from({ length: 40 }, (_, i) => ({ link: add('Navigation' + i, 'navigation') }));
+  early.push(...Array(90).fill(early[0]));
+  const late = add('DuetManualPlus', 'LATE TARGET');
+  const extra = add('DuetGuide', 'SECOND TARGET');
+  const links = [{ link: late + '#One' }, { link: late + '#Two' }, { link: extra }, { link: outside }, { link: excluded }];
+  getFileCache.mockImplementation(file => file.path !== duet ? { links: [], frontmatter: {} } : {
+    frontmatter: {}, links: kind === 'links' ? [...early, ...links] : early,
+    frontmatterLinks: kind === 'frontmatterLinks' ? links : [], embeds: kind === 'embeds' ? links : [],
+  });
+  const answer = await chat.sendMessage(question);
+  expect(answer.sources.map(s => s.notePath)).toEqual([duet, late, extra]);
+  expect(cachedRead.mock.calls.map(([file]) => file.path)).toEqual([duet, late, extra]);
+});
+
+it.each([true, false])('uses one complete note when a stale and current section both hit, stale first %s', async staleFirst => {
+  const { chat, calls, storage, cachedRead, plugin } = await fixture('chunks');
+  plugin.settings.retrieval.hybridSearch = false;
+  const index = JSON.parse(storage.get('mock/chunks/index.json')!);
+  index.notes = { 3: { path: unrelated, chunkIds: staleFirst ? ['gone', '3'] : ['3', 'gone'] } };
+  storage.set('mock/chunks/index.json', JSON.stringify(index));
+  storage.set('mock/chunks/gone.json', JSON.stringify({
+    ...JSON.parse(storage.get('mock/chunks/3.json')!), sectionHeading: 'Removed', chunkId: 'gone',
+  }));
+  const answer = await chat.sendMessage('topic');
+  expect(cachedRead).toHaveBeenCalledOnce();
+  expect(calls[0][1].content.match(/Distractor/g)).toHaveLength(1);
+  expect(answer.sources).toHaveLength(1);
+  expect(answer.sources[0].sectionHeading).toBeUndefined();
+  expect(answer.search?.references).toHaveLength(1);
+});
+
+it('does not save a failed scope check, provider error or failed save as a later topic', async () => {
+  const { chat, api, plugin, adapter, calls } = await fixture('chunks');
+  plugin.settings.retrieval.rerank = true;
+  vi.mocked(plugin.aiService.generateText).mockImplementationOnce(async () => {
+    api.settings.excludedFolders.push(duet);
+    return { success: true, model: 'stub', text: '1,2', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+  });
+  await expect(chat.sendMessageStreaming(question, vi.fn())).rejects.toThrow('scope changed');
+  const session = chat.getCurrentSession()!;
+  expect(session.title).toBe('New Chat');
+  expect(session.messages).toEqual([]);
+  plugin.settings.retrieval.rerank = false;
+  api.settings.excludedFolders.pop();
+  await chat.sendMessage('Orbit은 뭐야?');
+  vi.mocked(plugin.aiService.streamText).mockResolvedValueOnce({
+    success: false, error: 'Mock failure', text: '', model: 'stub',
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  });
+  await expect(chat.sendMessageStreaming('Failed request', vi.fn())).rejects.toThrow('Mock failure');
+  adapter.write.mockRejectedValueOnce(new Error('disk full'));
+  await expect(chat.sendMessage('Failed write')).rejects.toThrow('disk full');
+  const answer = await chat.sendMessage('그 기능은?');
+  expect(answer.sources[0].notePath).toBe(alias);
+  expect(JSON.stringify(calls[calls.length - 1])).not.toMatch(/Failed request|Failed write|CURRENT DUET/);
+  const saved = await chat.loadSession(session.id);
+  expect(saved!.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual(['Orbit은 뭐야?', '그 기능은?']);
+});
+
+it('does not read outside the current folder to collect historical source tags', async () => {
+  const { plugin, chat, cachedRead } = await fixture();
+  const reply = await chat.sendMessage(question);
+  plugin.settings.retrieval.targetFolder = '01_Wiki2/';
+  cachedRead.mockClear();
+  await plugin['noteExportService']['collectSourceTags'](chat.getCurrentSession()!);
+  expect(reply.sources.length).toBeGreaterThan(0);
+  expect(cachedRead).not.toHaveBeenCalled();
+});

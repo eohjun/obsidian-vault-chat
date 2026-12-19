@@ -467,3 +467,34 @@ it('checks exclusions before bulk indexing and again before each section leaves 
   expect(api.embedQuery).toHaveBeenCalledTimes(2);
   expect(snapshot()).toEqual(before);
 });
+
+it('uses a trailing slash consistently for the dashboard, indexing and live events', async () => {
+  const { plugin, service, contents, emit, ready, repo } = await fixture();
+  plugin.settings.retrieval.targetFolder = 'Notes/';
+  expect((await plugin.getIndexStats())?.notesInTargetFolder).toBe(2);
+  expect((await service.buildIndex('Notes/', [])).embedded).toBe(2);
+  vi.useFakeTimers();
+  ready();
+  contents.set(a, 'edited');
+  emit('modify', a);
+  await vi.advanceTimersByTimeAsync(5000);
+  await service.deleteNote('Notes/absent.md');
+  expect((await repo.findAll({ provider: 'local', model: 'one', dimensions: 2 })).some(c => c.content?.includes('edited'))).toBe(true);
+});
+
+it('keeps invalid target folders inert during layout, dashboard and vault events', async () => {
+  const { plugin, service, api, ready, emit } = await fixture();
+  const update = vi.spyOn(service, 'updateNote');
+  plugin.settings.retrieval.targetFolder = '/';
+  vi.useFakeTimers();
+  ready();
+  for (const value of ['/', '', 'Notes//', '../', 'Notes/../Notes', ' Notes']) {
+    plugin.settings.retrieval.targetFolder = value;
+    expect((await plugin.getIndexStats())?.notesInTargetFolder).toBe(0);
+    emit('modify', a);
+    await vi.advanceTimersByTimeAsync(5000);
+  }
+  expect(update).not.toHaveBeenCalled();
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  plugin.onunload();
+});

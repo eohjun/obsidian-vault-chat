@@ -1,5 +1,5 @@
 import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile } from 'obsidian';
-import { inSearchFolder, searchFolder } from './core/domain/utils/search-path';
+import { inSearchFolder, normalizedFolder, searchFolder } from './core/domain/utils/search-path';
 import { ProgressModal } from './ui/progress-modal';
 import { VaultChatSettings, mergeSettings, migrateSettings } from './settings';
 import { AIService } from './core/application/services/ai-service';
@@ -27,10 +27,12 @@ class ObsidianNoteFileProvider implements INoteFileProvider {
   ) {}
 
   getNotesInFolder(targetFolder: string, excludeFolders: string[]): NoteFile[] {
+    const root = normalizedFolder(targetFolder);
+    if (!root) return [];
     return this.app.vault
       .getMarkdownFiles()
       .filter((f) => {
-        if (!f.path.startsWith(targetFolder + '/') || this.gateway.isExcluded(f.path)) return false;
+        if (!inSearchFolder(f.path, root) || this.gateway.isExcluded(f.path)) return false;
         return !excludeFolders.some((ex) => f.path.startsWith(ex + '/'));
       })
       .map((f) => ({ path: f.path, basename: f.basename }));
@@ -68,7 +70,7 @@ export default class VaultChatPlugin extends Plugin {
     const sessionRepository = new SessionRepository(this);
 
     const vaultReader = new VaultReader(this.app, path =>
-      inSearchFolder(path, searchFolder(this.settings.retrieval.targetFolder)) &&
+      this.isInTargetFolder(path) &&
       this.retrievalService.isPathAllowed(path)
     );
     const noteWriter = new NoteWriter(this.app);
@@ -213,7 +215,7 @@ export default class VaultChatPlugin extends Plugin {
     try {
       const method = staleOnly ? 'updateStaleChunks' : 'buildIndex';
       const result = await this.chunkEmbeddingService[method](
-        this.settings.retrieval.targetFolder,
+        searchFolder(this.settings.retrieval.targetFolder),
         [],
         (progress) => {
           const pct = progress.total > 0
@@ -293,7 +295,7 @@ export default class VaultChatPlugin extends Plugin {
   }
 
   private isInTargetFolder(path: string): boolean {
-    return path.startsWith(this.settings.retrieval.targetFolder + '/');
+    return inSearchFolder(path, normalizedFolder(this.settings.retrieval.targetFolder));
   }
 
   async clearChunkIndex(): Promise<void> {

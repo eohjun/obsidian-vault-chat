@@ -1,7 +1,7 @@
 import { estimatedCost, inputBudget } from '../../domain/constants/model-configs';
 import { ChatMessage, Reference, SearchReport, SourceNote, createChatMessage } from '../../domain/entities/chat-message';
 import { ChatSession, createChatSession } from '../../domain/entities/chat-session';
-import { IVaultReader } from '../../domain/interfaces/i-vault-reader';
+import { IVaultReader, NoteFile } from '../../domain/interfaces/i-vault-reader';
 import { IRetrievalService } from '../../domain/interfaces/i-retrieval-service';
 import { ISessionRepository } from '../../domain/interfaces/i-session-repository';
 import type { IEmbeddingGateway } from '../../domain/interfaces/i-embedding-gateway';
@@ -90,10 +90,12 @@ export class ChatService {
     }
     const session = this.currentSession ?? await this.createSession();
     const turns = this.settings.chat.maxHistoryTurns;
-    const topic = previousTopic(query, session.messages, turns, folder);
+    const previous = previousTopic(query, session.messages, turns, folder);
+    const topic = previous?.message;
     const searchText = topic ? topic.content.slice(0, 500) + '\n' + query : query;
-    const hints = queryHints(topic?.content ?? query);
-    const { terms } = hints;
+    const hints = queryHints(topic && !previous?.compare ? topic.content : query);
+    const comparison = previous?.compare ? queryHints(previous.message.content) : undefined;
+    const terms = [...hints.terms, ...(comparison?.terms ?? [])];
     const report: SearchReport = {
       folder, method: 'local', hybrid: !!settings.hybridSearch, followUp: !!topic,
       issues: [], references: [],
@@ -108,10 +110,7 @@ export class ChatService {
       }
     };
 
-    session.messages.push(createChatMessage('user', query));
-    if (session.messages.length === 1) {
-      session.title = query.slice(0, 50) + (query.length > 50 ? '...' : '');
-    }
+    const user = createChatMessage('user', query);
 
     const vectors = await this.vectorCandidates(searchText, terms, settings, allowed, report);
     if (report.method !== 'local') report.vectorCandidates = vectors.length;
@@ -120,7 +119,7 @@ export class ChatService {
     if (report.hybrid) {
       try {
         candidates = await selectCandidates(
-          this.vaultReader, allowed, hints, vectors, limit, settings.hybridAlpha ?? 0.7
+          this.vaultReader, allowed, hints, vectors, limit, settings.hybridAlpha ?? 0.7, comparison
         );
       } catch {
         report.issues.push('Metadata search failed');
@@ -151,10 +150,9 @@ export class ChatService {
       });
       notes.splice(0, notes.length, ...order.map(i => notes[i]));
     }
-    const subject = candidates[0];
-    if (subject && subject.via !== 'note' && subject.via !== 'chunk') {
-      notes.sort((a, b) => Number(b.path === subject.notePath) - Number(a.path === subject.notePath));
-    }
+    const subjects = new Map(candidates.filter(c => c.subject).map((c, index) => [c.notePath, index]));
+    const priority = (note: NoteContent) => subjects.get(note.path) ?? subjects.size;
+    if (subjects.size) notes.sort((a, b) => priority(a) - priority(b));
 
     const provider = this.settings.ai.provider;
     const model = this.settings.ai.models[provider];
@@ -165,17 +163,21 @@ export class ChatService {
       ? await this.aiService.streamText(messages, onToken)
       : await this.aiService.generateText(messages);
 
+    if (!response.success) throw new Error(response.error || 'Answer generation failed');
     const sources: SourceNote[] = notes
       .filter(note => note.reference?.status === 'included' || note.reference?.status === 'partial')
       .map(note => ({
         notePath: note.path, title: note.title, similarity: note.similarity,
         ...(note.sectionHeading ? { sectionHeading: note.sectionHeading } : {}),
       }));
-    const answer = createChatMessage('assistant', response.success ? response.text : 'Error: ' + response.error, sources);
+    const answer = createChatMessage('assistant', response.text, sources);
     answer.search = report;
     answer.estimatedCostUSD = estimatedCost(provider, model, response.usage.inputTokens, response.usage.outputTokens);
-    session.messages.push(answer);
-    await this.sessionRepository.save(session);
+    // A failed turn must never become the next question's topic, even if saving fails.
+    const updated = { ...session, messages: [...session.messages, user, answer] };
+    if (!session.messages.length) updated.title = query.slice(0, 50) + (query.length > 50 ? '...' : '');
+    await this.sessionRepository.save(updated);
+    Object.assign(session, updated);
     return answer;
   }
 
@@ -248,10 +250,14 @@ export class ChatService {
         report.references.push({ ...reference, status: 'unreadable' });
         return;
       }
+      if (contents.some(n => n.path === path && !n.sectionHeading)) return;
       const section = sectionHeading ? extractSectionContent(body, sectionHeading) : null;
       if (sectionHeading && !section) {
-        // An indexed heading may have been renamed. Cite the current note only once.
-        if (contents.some(n => n.path === path && !n.sectionHeading)) return;
+        // The full current note supersedes every previously selected section of this file.
+        for (let i = contents.length - 1; i >= 0; i--) {
+          if (contents[i].path === path) contents.splice(i, 1);
+        }
+        report.references = report.references.filter(ref => ref.path !== path);
         sectionHeading = undefined;
         reference.sectionHeading = undefined;
         if (!report.issues.includes('Using current note for missing section')) {
@@ -267,13 +273,17 @@ export class ChatService {
     const root = contents[0];
     if (report.hybrid && root && this.vaultReader.linkedNotes) {
       try {
-        const links = this.vaultReader.linkedNotes(root.path, allowed)
-          .filter(link => allowed(link.path) && !cache.has(link.path))
-          .map(link => ({
-            link, matches: terms.filter(term => link.basename.toLowerCase().includes(term)).length,
-          }))
-          .sort((a, b) => b.matches - a.matches);
-        for (const { link } of links.slice(0, 2)) {
+        const links: { link: NoteFile; matches: number }[] = [];
+        for await (const link of this.vaultReader.linkedNotes(root.path, allowed)) {
+          if (!allowed(link.path) || cache.has(link.path)) continue;
+          const name = link.basename.normalize('NFC').toLowerCase();
+          const matches = terms.filter(term => name.includes(term)).length;
+          if (links.length === 2 && matches <= links[1].matches) continue;
+          links.push({ link, matches });
+          links.sort((a, b) => b.matches - a.matches);
+          if (links.length > 2) links.pop();
+        }
+        for (const { link } of links) {
           await read({ notePath: link.path, title: link.basename, via: 'link', similarity: 0 });
         }
       } catch {

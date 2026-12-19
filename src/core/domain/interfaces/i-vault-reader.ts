@@ -12,5 +12,5 @@ export interface IVaultReader {
   hasFolder?(path: string): boolean;
   readNote(notePath: string): Promise<string | null>;
   metadata?(allowed: (path: string) => boolean): AsyncIterable<NoteMetadata>;
-  linkedNotes?(path: string, allowed: (path: string) => boolean): NoteFile[];
+  linkedNotes?(path: string, allowed: (path: string) => boolean): AsyncIterable<NoteFile>;
 }

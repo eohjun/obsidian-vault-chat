@@ -4,6 +4,7 @@ import {
   AI_PROVIDERS,
   getModelsByProvider,
 } from 'obsidian-llm-shared';
+import { SUPPORTED_PROVIDERS } from '../settings';
 import type VaultChatPlugin from '../main';
 
 export class VaultChatSettingTab extends PluginSettingTab {
@@ -26,11 +27,13 @@ export class VaultChatSettingTab extends PluginSettingTab {
   private renderAISection(containerEl: HTMLElement): void {
     containerEl.createEl('h3', { text: 'AI Provider' });
 
-    const SUPPORTED_PROVIDERS = ['claude', 'openai', 'gemini'];
     const providerOptions: Record<string, string> = {};
-    for (const [id, config] of Object.entries(AI_PROVIDERS)) {
-      if (!SUPPORTED_PROVIDERS.includes(id)) continue;
-      providerOptions[id] = config.displayName;
+    for (const id of SUPPORTED_PROVIDERS) {
+      providerOptions[id] = AI_PROVIDERS[id].displayName;
+    }
+    const currentProvider = this.plugin.settings.ai.provider;
+    if (!SUPPORTED_PROVIDERS.includes(currentProvider)) {
+      providerOptions[currentProvider] = 'Unsupported provider — choose another';
     }
 
     new Setting(containerEl)
@@ -48,7 +51,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
       );
 
     // API key
-    const currentProvider = this.plugin.settings.ai.provider;
+    if (!SUPPORTED_PROVIDERS.includes(currentProvider)) return;
     const providerConfig = AI_PROVIDERS[currentProvider];
 
     new Setting(containerEl)

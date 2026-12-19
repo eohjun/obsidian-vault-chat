@@ -11,30 +11,8 @@ import { BaseProvider, AIRequestOptions, StreamCallback } from './base-provider'
 export class ClaudeProvider extends BaseProvider {
   readonly id: AIProviderType = 'claude';
 
-  async testApiKey(apiKey: string): Promise<boolean> {
-    try {
-      const headers = getAnthropicHeaders(apiKey);
-      const body = buildAnthropicBody(
-        [{ role: 'user', content: 'Hi' }],
-        'claude-haiku-4-5',
-        { maxTokens: 1 }
-      );
-      await this.makeRequest(
-        `${this.config.endpoint}/messages`,
-        'POST',
-        headers,
-        JSON.stringify(body)
-      );
-      return true;
-    } catch (error) {
-      if (error instanceof Error) {
-        const msg = error.message;
-        if (msg.includes('401') || msg.includes('403') || msg.includes('authentication') || msg.includes('invalid')) {
-          return false;
-        }
-      }
-      return true;
-    }
+  protected headers(apiKey: string): Record<string, string> {
+    return getAnthropicHeaders(apiKey);
   }
 
   async generateText(
@@ -43,7 +21,7 @@ export class ClaudeProvider extends BaseProvider {
     options?: AIRequestOptions
   ): Promise<LLMCompletionResponse> {
     const model = options?.model || this.config.defaultModel;
-    const headers = getAnthropicHeaders(apiKey);
+    const headers = this.headers(apiKey);
     const body = buildAnthropicBody(messages, model, {
       maxTokens: options?.maxTokens ?? 4096,
       temperature: options?.temperature,
@@ -76,13 +54,13 @@ export class ClaudeProvider extends BaseProvider {
     options?: AIRequestOptions
   ): Promise<LLMCompletionResponse> {
     const model = options?.model || this.config.defaultModel;
-    const headers = getAnthropicHeaders(apiKey);
+    const headers = this.headers(apiKey);
     const body = buildAnthropicBody(messages, model, {
       maxTokens: options?.maxTokens ?? 4096,
       temperature: options?.temperature,
     });
 
-    (body as any).stream = true;
+    body.stream = true;
 
     try {
       const fullText = await this.streamSSE(

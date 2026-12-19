@@ -1,6 +1,6 @@
 import { Plugin, WorkspaceLeaf, Notice, TFile, TAbstractFile, debounce } from 'obsidian';
 import { ProgressModal } from './ui/progress-modal';
-import { VaultChatSettings, DEFAULT_SETTINGS } from './settings';
+import { VaultChatSettings, mergeSettings } from './settings';
 import { AIService } from './core/application/services/ai-service';
 import { ChatService } from './core/application/services/chat-service';
 import { NoteExportService } from './core/application/services/note-export-service';
@@ -151,15 +151,7 @@ export default class VaultChatPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const saved = await this.loadData();
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
-    // Deep-merge nested objects so new fields get defaults
-    if (saved) {
-      this.settings.ai = Object.assign({}, DEFAULT_SETTINGS.ai, saved.ai);
-      this.settings.retrieval = Object.assign({}, DEFAULT_SETTINGS.retrieval, saved.retrieval);
-      this.settings.chat = Object.assign({}, DEFAULT_SETTINGS.chat, saved.chat);
-      this.settings.export = Object.assign({}, DEFAULT_SETTINGS.export, saved.export);
-    }
+    this.settings = mergeSettings(await this.loadData());
   }
 
   async saveSettings(): Promise<void> {

@@ -86,6 +86,7 @@ export abstract class BaseProvider implements IAIProvider {
       }
     }
 
+    if (!fullText) throw new Error('Stream ended without text');
     return fullText;
   }
 
@@ -106,7 +107,20 @@ export abstract class BaseProvider implements IAIProvider {
     return { message: 'An unknown error occurred', code: 'UNKNOWN' };
   }
 
-  abstract testApiKey(apiKey: string): Promise<boolean>;
+  protected abstract headers(apiKey: string): Record<string, string>;
+
+  async testApiKey(apiKey: string): Promise<boolean> {
+    const response = await requestUrl({
+      url: `${this.config.endpoint}/models`,
+      method: 'GET',
+      headers: this.headers(apiKey),
+      throw: false,
+    });
+    if (response.status === 401 || response.status === 403) return false;
+    if (response.status !== 200) throw new Error('Model listing failed');
+    return true;
+  }
+
   abstract generateText(
     messages: LLMMessage[],
     apiKey: string,

@@ -12,3 +12,4 @@ export class Setting {}
 export const Platform = {};
 export const normalizePath = (p: string) => p;
 export const requestUrl = async () => ({});
+export class FuzzySuggestModal {}

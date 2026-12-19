@@ -1,6 +1,8 @@
 import {
   AIProviderType,
   AI_PROVIDERS,
+  isDeprecatedModel,
+  getModelConfig,
 } from 'obsidian-llm-shared';
 
 export interface VaultChatSettings {
@@ -67,3 +69,29 @@ export const DEFAULT_SETTINGS: VaultChatSettings = {
     outputFolder: '03_Resources/Literature_Notes',
   },
 };
+
+export const SUPPORTED_PROVIDERS: AIProviderType[] = ['claude', 'openai', 'gemini'];
+
+export function mergeSettings(saved: Partial<VaultChatSettings> | null): VaultChatSettings {
+  const models = { ...DEFAULT_SETTINGS.ai.models, ...saved?.ai?.models };
+  for (const provider of SUPPORTED_PROVIDERS) {
+    const model = models[provider];
+    if (typeof model !== 'string' || isDeprecatedModel(model) || getModelConfig(model)?.provider !== provider) {
+      models[provider] = AI_PROVIDERS[provider].defaultModel;
+    }
+  }
+
+  return {
+    ...DEFAULT_SETTINGS,
+    ...saved,
+    ai: {
+      ...DEFAULT_SETTINGS.ai,
+      ...saved?.ai,
+      models,
+      apiKeys: { ...saved?.ai?.apiKeys },
+    },
+    retrieval: { ...DEFAULT_SETTINGS.retrieval, ...saved?.retrieval },
+    chat: { ...DEFAULT_SETTINGS.chat, ...saved?.chat },
+    export: { ...DEFAULT_SETTINGS.export, ...saved?.export },
+  };
+}

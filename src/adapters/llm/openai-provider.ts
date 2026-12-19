@@ -11,24 +11,8 @@ import { BaseProvider, AIRequestOptions, StreamCallback } from './base-provider'
 export class OpenAIProvider extends BaseProvider {
   readonly id: AIProviderType = 'openai';
 
-  async testApiKey(apiKey: string): Promise<boolean> {
-    try {
-      const headers = getOpenAIHeaders(apiKey);
-      await this.makeRequest(
-        `${this.config.endpoint}/models`,
-        'GET',
-        headers
-      );
-      return true;
-    } catch (error) {
-      if (error instanceof Error) {
-        const msg = error.message;
-        if (msg.includes('401') || msg.includes('403') || msg.includes('invalid')) {
-          return false;
-        }
-      }
-      return true;
-    }
+  protected headers(apiKey: string): Record<string, string> {
+    return getOpenAIHeaders(apiKey);
   }
 
   async generateText(
@@ -37,13 +21,11 @@ export class OpenAIProvider extends BaseProvider {
     options?: AIRequestOptions
   ): Promise<LLMCompletionResponse> {
     const model = options?.model || this.config.defaultModel;
-    const headers = getOpenAIHeaders(apiKey);
+    const headers = this.headers(apiKey);
     const body = buildOpenAIBody(messages, model, {
       maxTokens: options?.maxTokens ?? 4096,
       temperature: options?.temperature,
     });
-
-
 
     try {
       const raw = await this.makeRequest<unknown>(
@@ -72,15 +54,11 @@ export class OpenAIProvider extends BaseProvider {
     options?: AIRequestOptions
   ): Promise<LLMCompletionResponse> {
     const model = options?.model || this.config.defaultModel;
-    const headers = getOpenAIHeaders(apiKey);
+    const headers = this.headers(apiKey);
     const body = buildOpenAIBody(messages, model, {
       maxTokens: options?.maxTokens ?? 4096,
       temperature: options?.temperature,
     });
-
-    if (body.reasoning && (body.reasoning as any).effort === 'none') {
-      delete body.reasoning;
-    }
 
     body.stream = true;
 

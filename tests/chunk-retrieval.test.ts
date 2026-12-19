@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { Plugin } from 'obsidian';
+import { VaultEmbeddingsRetriever } from '../src/adapters/retrieval/vault-embeddings-retriever';
 import { ChunkEmbeddingRepository } from '../src/adapters/storage/chunk-embedding-repository';
 import { ChunkSearchService } from '../src/core/application/services/chunk-search-service';
 import { ChatService } from '../src/core/application/services/chat-service';
@@ -85,19 +86,18 @@ it('bounds concurrent chunk reads and preserves tie order across batches', async
   expect(results.map(r => r.chunkId)).toEqual(ids.slice(0, 17));
 });
 
-it('blocks chat before query embedding when the stored model differs at equal dimensions', async () => {
-  const { service, reads } = fixture();
-  const settings = mergeSettings(null);
-  settings.retrieval.chunkSearch = true;
-  const embedText = vi.fn(async () => [1, 0]);
-  const chat = new ChatService(
-    { readNote: vi.fn() }, {} as never, {} as never,
-    { deleteOldest: vi.fn(), save: vi.fn() } as never,
-    settings, service,
-    { isAvailable: () => true, embedText, getProviderInfo: () => ({ ...model, model: 'two' }) },
+it('applies top K after folder filtering while preserving order with one search', async () => {
+  const ranked = Array.from({ length: 36 }, (_, i) => ({
+    noteId: String(i), title: String(i), similarity: 1 - i / 100,
+    notePath: (i < 24 ? 'Notes-old/' : 'Notes/') + i + '.md',
+  }));
+  const searchSimilar = vi.fn(async (query: string, options: { limit: number }) =>
+    ranked.slice(0, options.limit)
   );
-  await expect(chat.sendMessage('question')).rejects.toThrow('Build Chunk Index');
-  await expect(chat.sendMessageStreaming('question', vi.fn())).rejects.toThrow('Build Chunk Index');
-  expect(embedText).not.toHaveBeenCalled();
-  expect(reads).toEqual([]);
+  const retriever = new VaultEmbeddingsRetriever({
+    plugins: { getPlugin: () => ({ isConfigured: () => true, searchSimilar }) },
+  } as never);
+  const matches = await retriever.search('question', { targetFolder: 'Notes', limit: 10, threshold: 0.3 });
+  expect(matches.map(m => m.title)).toEqual(ranked.slice(24, 34).map(m => m.title));
+  expect(searchSimilar).toHaveBeenCalledOnce();
 });

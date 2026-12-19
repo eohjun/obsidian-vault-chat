@@ -24,6 +24,9 @@ export class ProgressModal extends Modal {
     contentEl.addClass('vault-chat-progress-modal');
 
     contentEl.createEl('h3', { text: this.title });
+    contentEl.createEl('p', {
+      text: 'Embedding may incur charges. If this run fails or stops, the previous index stays in place. Retrying starts over and may charge again for processed notes.',
+    });
 
     this.statusText = contentEl.createDiv({ cls: 'vc-progress-status' });
     this.statusText.setText('Preparing...');

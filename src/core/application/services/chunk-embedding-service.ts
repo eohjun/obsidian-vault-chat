@@ -18,7 +18,6 @@ export interface ChunkBuildProgress {
   total: number;
   completed: number;
   skipped: number;
-  failed: number;
   currentNote: string | null;
 }
 
@@ -158,8 +157,18 @@ export class ChunkEmbeddingService {
         draft.index = { ...createEmptyChunkIndex(), ...model };
       }
       const notes = list();
+      // Catch deterministic path hash collisions before spending any embedding calls.
+      const paths = new Map<string, string>();
+      for (const note of notes) {
+        const id = generateNoteId(note.path);
+        const other = paths.get(id) ?? draft.index.notes[id]?.path;
+        if (other && other !== note.path) {
+          throw new Error(`Conflicting note IDs for ${other} and ${note.path}. Rename one before retrying.`);
+        }
+        paths.set(id, note.path);
+      }
       const progress: ChunkBuildProgress = {
-        total: notes.length, completed: 0, skipped: 0, failed: 0, currentNote: null,
+        total: notes.length, completed: 0, skipped: 0, currentNote: null,
       };
       let embedded = 0;
       for (const note of notes) {
@@ -173,27 +182,29 @@ export class ChunkEmbeddingService {
         onProgress?.(progress);
       }
       if (rebuild && allowRebuild && !embedded) throw new Error('No indexable notes. Index unchanged.');
-      return { embedded, skipped: progress.skipped, failed: progress.failed };
+      return { embedded, skipped: progress.skipped };
     }, check);
   }
 
   private async stageNote(draft: Draft, note: NoteFile, model: EmbeddingProviderInfo, check: () => void) {
     const noteId = generateNoteId(note.path);
     const existing = draft.index.notes[noteId];
-    if (existing && existing.path !== note.path) throw new Error('Conflicting note IDs');
     const content = await this.vaultReader.readNote(note.path);
     if (content === null) throw new Error('Unable to read note. Index unchanged.');
     const noteContentHash = await hashContent(content);
     if (existing?.noteContentHash === noteContentHash) return 0;
 
     const chunks = chunkNote(content, note.basename);
-    if (!chunks.length) return 0;
+    if (!chunks.length) {
+      delete draft.index.notes[noteId];
+      return 0;
+    }
     const chunkIds: string[] = [];
     const now = new Date().toISOString();
     for (const chunk of chunks) {
       const contentHash = await hashContent(chunk.content);
       check();
-      const vector = await this.embeddingGateway.embedText(chunk.content);
+      const vector = await this.embeddingGateway.embedText(chunk.content, note.path);
       check();
       if (!Array.isArray(vector) || vector.length !== model.dimensions || !vector.every(Number.isFinite)) {
         throw new Error('Invalid embedding vector');

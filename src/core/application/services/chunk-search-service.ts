@@ -1,4 +1,4 @@
-import { assertCompatible } from '../../domain/entities/chunk-embedding';
+import { sameEmbeddingModel } from '../../domain/entities/chunk-embedding';
 import type { EmbeddingProviderInfo } from '../../domain/interfaces/i-embedding-gateway';
 import type { IChunkRepository } from '../../domain/interfaces/i-chunk-repository';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
@@ -30,12 +30,12 @@ export interface ChunkSearchOptions {
 export class ChunkSearchService {
   constructor(private readonly chunkRepository: IChunkRepository) {}
 
-  async canSearchChunks(model: EmbeddingProviderInfo): Promise<boolean> {
+  async canSearchChunks(model: EmbeddingProviderInfo, targetFolder: string): Promise<boolean> {
     const index = await this.chunkRepository.getIndex();
-    // Legacy vectors cannot be identified by dimension alone. Decide before any paid query.
-    if (index.version === '1.0.0' && (!index.provider || !index.model)) return false;
-    assertCompatible(index, model);
-    return true;
+    // Choose a single retrieval path before paying for a query embedding.
+    return sameEmbeddingModel(index, model) && Object.values(index.notes).some(entry =>
+      entry.chunkIds.length > 0 && entry.path.startsWith(targetFolder + '/')
+    );
   }
 
   async search(

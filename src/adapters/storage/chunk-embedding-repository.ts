@@ -36,7 +36,14 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     const filePath = this.chunkPath(chunkId);
     const adapter = this.plugin.app.vault.adapter;
     if (!(await adapter.exists(filePath))) return null;
-    const content = await adapter.read(filePath);
+    let content: string;
+    try {
+      content = await adapter.read(filePath);
+    } catch (error) {
+      // A committed update may retire this immutable file after the existence check.
+      if (!(await adapter.exists(filePath))) return null;
+      throw error;
+    }
     return JSON.parse(content) as ChunkEmbedding;
   }
 

@@ -10,6 +10,6 @@ export class Notice {
 export class Modal {}
 export class Setting {}
 export const Platform = { isDesktopApp: true };
-export const normalizePath = (p: string) => p;
+export const normalizePath = (p: string) => p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/$/, '');
 export const requestUrl = async () => ({});
 export class FuzzySuggestModal {}

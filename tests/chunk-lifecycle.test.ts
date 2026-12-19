@@ -45,12 +45,15 @@ async function fixture(legacy = false) {
   }
   const initial = legacy ? snapshot() : undefined;
   const api = {
+    autoPaused: false,
     settings: { autoEmbed: true, excludedFolders: [] as string[] },
     isConfigured: () => true, getProviderInfo: () => provider,
-    searchSimilar: vi.fn(async () => [
-      { noteId: 'out', notePath: 'Notes-old/other.md', title: 'Other', similarity: 1 },
+    searchSimilar: vi.fn(async (query: string, options: { limit: number }) => [
+      ...Array.from({ length: 24 }, (_, i) => ({
+        noteId: String(i), notePath: 'Notes-old/' + i + '.md', title: 'Other', similarity: 1,
+      })),
       { noteId: 'in', notePath: b, title: 'B', similarity: 0.9 },
-    ]),
+    ].slice(0, options.limit)),
     embedQuery: vi.fn(async (text: string) => [text.length, 0]),
   };
   const contents = new Map<string, string>([[a, 'alpha'], [b, 'beta']]);
@@ -336,7 +339,7 @@ it('keeps legacy 3072-dimension chat usable via note search without reading or r
   const first = await chat.sendMessage('first');
   const second = await chat.sendMessageStreaming('second', vi.fn());
   expect(api.searchSimilar.mock.calls).toEqual(['first', 'second'].map(query => [
-    query, { limit: 20, threshold: 0.3 },
+    query, { limit: Number.MAX_SAFE_INTEGER, threshold: 0.3 },
   ]));
   for (const message of [first, second]) {
     expect(message.sources).toEqual([{ notePath: b, title: 'B', similarity: 0.9 }]);
@@ -352,4 +355,115 @@ it('keeps legacy 3072-dimension chat usable via note search without reading or r
   expect(snapshot()).toEqual(initial);
   expect(plugin.settings.retrieval.chunkSearch).toBe(true);
   plugin.onunload();
+});
+
+it.each(['cleared', 'different model', 'different provider', 'empty'])('uses one note search with the first match ranked 25th when the index is %s', async kind => {
+  const { plugin, api, service, provider, snapshot } = await fixture();
+  if (kind !== 'empty') await service.buildIndex('Notes', []);
+  if (kind === 'cleared') await service.clearIndex();
+  if (kind === 'different model') provider.model = 'two';
+  if (kind === 'different provider') provider.provider = 'other';
+  api.embedQuery.mockClear();
+  const before = snapshot();
+  const result = { success: true, text: 'answer', model: 'offline', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+  vi.spyOn(plugin.aiService, 'streamText').mockResolvedValue(result);
+  vi.spyOn(plugin.aiService, 'generateText').mockResolvedValue(result);
+  const reply = kind === 'different model'
+    ? await plugin['chatService'].sendMessage('question')
+    : await plugin['chatService'].sendMessageStreaming('question', vi.fn());
+  expect(reply.sources.map(s => s.notePath)).toEqual([b]);
+  expect(api.searchSimilar).toHaveBeenCalledOnce();
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  expect(snapshot()).toEqual(before);
+  plugin.onunload();
+});
+
+it('detects colliding note IDs at the end of a rebuild before charging for the first note', async () => {
+  const { service, files, contents, api, provider, snapshot } = await fixture();
+  await service.buildIndex('Notes', []);
+  provider.model = 'two';
+  const before = snapshot();
+  for (const basename of ['Aa', 'BB']) {
+    const path = 'Notes/' + basename + '.md';
+    files.set(path, Object.assign(new TFile(), { path, basename, extension: 'md' }));
+    contents.set(path, 'content');
+  }
+  api.embedQuery.mockClear();
+  await expect(service.buildIndex('Notes', [])).rejects.toThrow('Conflicting note IDs');
+  expect(snapshot()).toEqual(before);
+  expect(api.embedQuery).not.toHaveBeenCalled();
+});
+
+it('honors runtime pause at schedule and dispatch and normalized exclusions without suppressing siblings', async () => {
+  const { service, api, ready, emit, plugin } = await fixture();
+  vi.useFakeTimers();
+  const update = vi.spyOn(service, 'updateNote').mockResolvedValue({ embedded: 0, skipped: true });
+  ready();
+  api.autoPaused = true;
+  emit('modify', a);
+  api.autoPaused = false;
+  await vi.advanceTimersByTimeAsync(5000);
+  emit('modify', b);
+  api.autoPaused = true;
+  await vi.advanceTimersByTimeAsync(5000);
+  api.autoPaused = false;
+  api.settings.excludedFolders = ['Notes/'];
+  emit('modify', a);
+  await vi.advanceTimersByTimeAsync(5000);
+  api.settings.excludedFolders = ['Notes//A.md', 'Notes-old/'];
+  emit('create', a);
+  emit('create', b);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(update.mock.calls[0][0]).toBe(b);
+  plugin.onunload();
+});
+
+it('retires zero-section notes only when the entire update succeeds', async () => {
+  const { service, api, contents, snapshot, repo, provider } = await fixture();
+  await service.buildIndex('Notes', []);
+  const before = snapshot();
+  contents.set(a, '## 참고 자료\nonly metadata');
+  contents.set(b, 'updated');
+  api.embedQuery.mockRejectedValueOnce(new Error('offline'));
+  await expect(service.updateStaleChunks('Notes', [])).rejects.toThrow('offline');
+  expect(snapshot()).toEqual(before);
+  await service.updateStaleChunks('Notes', []);
+  expect((await repo.findAll(provider)).map(c => c.notePath)).toEqual([b]);
+  expect(Object.keys(snapshot())).toHaveLength(2);
+  contents.set(b, '');
+  await service.updateNote(b, 'B');
+  expect(await repo.count()).toBe(0);
+  expect(Object.keys(snapshot())).toEqual(['index.json']);
+});
+
+it('tolerates removal between exists and read but propagates other storage failures', async () => {
+  const { service, repo, adapter } = await fixture();
+  await service.updateNote(a, 'A');
+  const id = Object.values((await repo.getIndex()).notes)[0].chunkIds[0];
+  const read = vi.spyOn(adapter, 'read');
+  read.mockRejectedValueOnce(new Error('permission denied'));
+  await expect(repo.findByChunkId(id)).rejects.toThrow('permission denied');
+  const original = read.getMockImplementation()!;
+  read.mockImplementationOnce(async path => {
+    await adapter.remove(path);
+    return original(path);
+  });
+  expect(await repo.findByChunkId(id)).toBeNull();
+});
+
+it('checks exclusions before bulk indexing and again before each section leaves the vault', async () => {
+  const { service, api, contents, snapshot } = await fixture();
+  api.settings.excludedFolders = ['Notes//A.md'];
+  await service.buildIndex('Notes', []);
+  expect(api.embedQuery.mock.calls).toEqual([['# B\n\nbeta']]);
+  const before = snapshot();
+  contents.set(b, two);
+  api.embedQuery.mockImplementationOnce(async () => {
+    api.settings.excludedFolders = ['Notes/'];
+    return [1, 0];
+  });
+  await expect(service.buildIndex('Notes', [])).rejects.toThrow('excluded');
+  expect(api.embedQuery).toHaveBeenCalledTimes(2);
+  expect(snapshot()).toEqual(before);
 });

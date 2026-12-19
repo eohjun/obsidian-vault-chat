@@ -5,7 +5,7 @@ export interface EmbeddingProviderInfo {
 }
 
 export interface IEmbeddingGateway {
-  embedText(text: string): Promise<number[]>;
+  embedText(text: string, notePath?: string): Promise<number[]>;
   getProviderInfo(): EmbeddingProviderInfo | null;
   isAvailable(): boolean;
 }

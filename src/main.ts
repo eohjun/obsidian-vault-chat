@@ -20,13 +20,16 @@ import { OpenAIProvider } from './adapters/llm/openai-provider';
 import { GeminiProvider } from './adapters/llm/gemini-provider';
 
 class ObsidianNoteFileProvider implements INoteFileProvider {
-  constructor(private readonly app: import('obsidian').App) {}
+  constructor(
+    private readonly app: import('obsidian').App,
+    private readonly gateway: VaultEmbeddingsGateway
+  ) {}
 
   getNotesInFolder(targetFolder: string, excludeFolders: string[]): NoteFile[] {
     return this.app.vault
       .getMarkdownFiles()
       .filter((f) => {
-        if (!f.path.startsWith(targetFolder + '/')) return false;
+        if (!f.path.startsWith(targetFolder + '/') || this.gateway.isExcluded(f.path)) return false;
         return !excludeFolders.some((ex) => f.path.startsWith(ex + '/'));
       })
       .map((f) => ({ path: f.path, basename: f.basename }));
@@ -73,7 +76,7 @@ export default class VaultChatPlugin extends Plugin {
     if (this.unloaded) return;
 
     this.chunkSearchService = new ChunkSearchService(this.chunkRepository);
-    this.noteFileProvider = new ObsidianNoteFileProvider(this.app);
+    this.noteFileProvider = new ObsidianNoteFileProvider(this.app, this.embeddingGateway);
     this.chunkEmbeddingService = new ChunkEmbeddingService(
       this.chunkRepository,
       this.embeddingGateway,
@@ -91,7 +94,7 @@ export default class VaultChatPlugin extends Plugin {
       this.chunkSearchService,
       this.embeddingGateway,
       () => new Notice(
-        'Vault Chat is using note search because the legacy chunk index has no model information. Existing chunks are preserved.',
+        'Vault Chat is using note search because this folder has no compatible indexed chunks. Existing chunks are preserved.',
         8000
       )
     );
@@ -224,7 +227,7 @@ export default class VaultChatPlugin extends Plugin {
       );
 
       modal.setComplete(
-        `Complete: ${result.embedded} chunks embedded, ${result.skipped} skipped, ${result.failed} failed`
+        `Complete: ${result.embedded} chunks embedded, ${result.skipped} skipped`
       );
     } catch (e) {
       modal.setError(`Failed: ${e}`);

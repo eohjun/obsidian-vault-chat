@@ -40,7 +40,7 @@ export class ChatService {
     private settings: ChatServiceConfig,
     private chunkSearchService?: ChunkSearchService,
     private embeddingGateway?: IEmbeddingGateway,
-    private onLegacyFallback?: () => void
+    private onNoteFallback?: () => void
   ) {
     this.rerankService = new RerankService(aiService);
   }
@@ -184,13 +184,12 @@ export class ChatService {
     const { chunkSearch, topK, similarityThreshold, targetFolder } = this.settings.retrieval;
     if (chunkSearch && this.chunkSearchService && this.embeddingGateway?.isAvailable()) {
       const info = this.embeddingGateway.getProviderInfo();
-      if (!info) throw new Error('Embedding model unavailable');
-      const model = { ...info };
-      if (await this.chunkSearchService.canSearchChunks(model)) {
+      const model = info && { ...info };
+      if (model && await this.chunkSearchService.canSearchChunks(model, targetFolder)) {
         return this.searchByChunks(query, model);
       }
-      this.onLegacyFallback?.();
-      this.onLegacyFallback = undefined;
+      this.onNoteFallback?.();
+      this.onNoteFallback = undefined;
     }
     const sources = await this.retrievalService.search(query, {
       limit: topK, threshold: similarityThreshold, targetFolder,

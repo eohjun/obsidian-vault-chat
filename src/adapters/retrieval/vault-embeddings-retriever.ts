@@ -49,10 +49,10 @@ export class VaultEmbeddingsRetriever implements IRetrievalService {
       throw new VaultEmbeddingsUnavailableError();
     }
 
-    // Search without folder exclusion, then filter results by targetFolder
-    // (more efficient than enumerating all vault folders for exclusion)
+    // Vault Embeddings sorts all matches before slicing and has no include-folder option.
+    // Request that sorted list once so unrelated folders cannot consume the top K.
     const results = await plugin.searchSimilar(query, {
-      limit: options.limit * 2, // over-fetch to compensate for post-filter
+      limit: Number.MAX_SAFE_INTEGER,
       threshold: options.threshold,
     });
 

@@ -89,7 +89,11 @@ export default class VaultChatPlugin extends Plugin {
       sessionRepository,
       this.settings,
       this.chunkSearchService,
-      this.embeddingGateway
+      this.embeddingGateway,
+      () => new Notice(
+        'Vault Chat is using note search because the legacy chunk index has no model information. Existing chunks are preserved.',
+        8000
+      )
     );
     this.noteExportService = new NoteExportService(
       noteWriter,

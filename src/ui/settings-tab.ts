@@ -261,7 +261,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
 
       new Setting(containerEl)
         .setName('Build Chunk Index')
-        .setDesc('Update the target folder. Legacy indexes and model changes require re-embedding the entire folder and may incur charges.')
+        .setDesc('Legacy indexes use note search without a rebuild. Rebuilding a legacy index or switching models here re-embeds the target folder and may incur charges.')
         .addButton((button) =>
           button
             .setButtonText('Build Index')

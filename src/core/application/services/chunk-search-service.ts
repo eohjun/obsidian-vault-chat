@@ -30,8 +30,12 @@ export interface ChunkSearchOptions {
 export class ChunkSearchService {
   constructor(private readonly chunkRepository: IChunkRepository) {}
 
-  async checkModel(model: EmbeddingProviderInfo): Promise<void> {
-    assertCompatible(await this.chunkRepository.getIndex(), model);
+  async canSearchChunks(model: EmbeddingProviderInfo): Promise<boolean> {
+    const index = await this.chunkRepository.getIndex();
+    // Legacy vectors cannot be identified by dimension alone. Decide before any paid query.
+    if (index.version === '1.0.0' && (!index.provider || !index.model)) return false;
+    assertCompatible(index, model);
+    return true;
   }
 
   async search(

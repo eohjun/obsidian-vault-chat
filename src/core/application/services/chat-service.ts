@@ -4,7 +4,7 @@ import { ChatSession, createChatSession } from '../../domain/entities/chat-sessi
 import { IVaultReader } from '../../domain/interfaces/i-vault-reader';
 import { IRetrievalService } from '../../domain/interfaces/i-retrieval-service';
 import { ISessionRepository } from '../../domain/interfaces/i-session-repository';
-import type { IEmbeddingGateway } from '../../domain/interfaces/i-embedding-gateway';
+import type { EmbeddingProviderInfo, IEmbeddingGateway } from '../../domain/interfaces/i-embedding-gateway';
 import type { StreamCallback } from '../../domain/interfaces/i-ai-provider';
 import { AIService } from './ai-service';
 import { RerankService } from './rerank-service';
@@ -39,7 +39,8 @@ export class ChatService {
     private readonly sessionRepository: ISessionRepository,
     private settings: ChatServiceConfig,
     private chunkSearchService?: ChunkSearchService,
-    private embeddingGateway?: IEmbeddingGateway
+    private embeddingGateway?: IEmbeddingGateway,
+    private onLegacyFallback?: () => void
   ) {
     this.rerankService = new RerankService(aiService);
   }
@@ -89,26 +90,7 @@ export class ChatService {
     }
 
     // 2. Search relevant notes (chunk or note-level)
-    const useChunkSearch =
-      this.settings.retrieval.chunkSearch &&
-      this.chunkSearchService &&
-      this.embeddingGateway?.isAvailable();
-
-    let sources: SourceNote[];
-    let noteContents: NoteContent[];
-
-    if (useChunkSearch) {
-      const result = await this.searchByChunks(query);
-      sources = result.sources;
-      noteContents = result.noteContents;
-    } else {
-      sources = await this.retrievalService.search(query, {
-        limit: this.settings.retrieval.topK,
-        threshold: this.settings.retrieval.similarityThreshold,
-        targetFolder: this.settings.retrieval.targetFolder,
-      });
-      noteContents = await this.readNoteContents(sources);
-    }
+    const { sources, noteContents } = await this.retrieve(query);
 
     // 3. Build LLM context (auto-detects chunk mode via sectionHeading)
     const provider = this.settings.ai.provider;
@@ -165,26 +147,7 @@ export class ChatService {
     }
 
     // Search (same logic as sendMessage)
-    const useChunkSearch =
-      this.settings.retrieval.chunkSearch &&
-      this.chunkSearchService &&
-      this.embeddingGateway?.isAvailable();
-
-    let sources: SourceNote[];
-    let noteContents: NoteContent[];
-
-    if (useChunkSearch) {
-      const result = await this.searchByChunks(query);
-      sources = result.sources;
-      noteContents = result.noteContents;
-    } else {
-      sources = await this.retrievalService.search(query, {
-        limit: this.settings.retrieval.topK,
-        threshold: this.settings.retrieval.similarityThreshold,
-        targetFolder: this.settings.retrieval.targetFolder,
-      });
-      noteContents = await this.readNoteContents(sources);
-    }
+    const { sources, noteContents } = await this.retrieve(query);
 
     // Build context
     const provider = this.settings.ai.provider;
@@ -217,14 +180,29 @@ export class ChatService {
     return assistantMessage;
   }
 
+  private async retrieve(query: string): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
+    const { chunkSearch, topK, similarityThreshold, targetFolder } = this.settings.retrieval;
+    if (chunkSearch && this.chunkSearchService && this.embeddingGateway?.isAvailable()) {
+      const info = this.embeddingGateway.getProviderInfo();
+      if (!info) throw new Error('Embedding model unavailable');
+      const model = { ...info };
+      if (await this.chunkSearchService.canSearchChunks(model)) {
+        return this.searchByChunks(query, model);
+      }
+      this.onLegacyFallback?.();
+      this.onLegacyFallback = undefined;
+    }
+    const sources = await this.retrievalService.search(query, {
+      limit: topK, threshold: similarityThreshold, targetFolder,
+    });
+    return { sources, noteContents: await this.readNoteContents(sources) };
+  }
+
   private async searchByChunks(
-    query: string
+    query: string,
+    model: EmbeddingProviderInfo
   ): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
     const gateway = this.embeddingGateway!;
-    const info = gateway.getProviderInfo();
-    if (!info) throw new Error('Embedding model unavailable');
-    const model = { ...info };
-    await this.chunkSearchService!.checkModel(model);
     const checkModel = () => {
       if (!sameEmbeddingModel(gateway.getProviderInfo(), model)) throw new Error('Embedding model changed');
     };

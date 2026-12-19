@@ -15,12 +15,13 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true });
 });
 
-async function fixture() {
+async function fixture(legacy = false) {
   const root = mkdtempSync(join(tmpdir(), 'vault-chat-test-'));
   roots.push(root);
   const full = (path: string) => join(root, path);
   const adapter = {
     getFullPath: full,
+    list: async (path: string) => ({ files: readdirSync(full(path)).map(name => path + '/' + name) }),
     exists: async (path: string) => existsSync(full(path)),
     mkdir: async (path: string) => mkdirSync(full(path), { recursive: true }),
     read: async (path: string) => readFileSync(full(path), 'utf8'),
@@ -30,10 +31,26 @@ async function fixture() {
   const snapshot = () => Object.fromEntries(readdirSync(full('mock/chunks')).map(
     name => [name, readFileSync(full('mock/chunks/' + name), 'utf8')]
   ));
-  const provider = { provider: 'local', model: 'one', dimensions: 2 };
+  const provider = { provider: 'local', model: 'one', dimensions: legacy ? 3072 : 2 };
+  if (legacy) {
+    const chunkId = '1dddbfad__0';
+    await adapter.mkdir('mock/chunks');
+    await adapter.write('mock/chunks/index.json', JSON.stringify({
+      version: '1.0.0', dimensions: 3072, totalChunks: 1, lastUpdated: '2026-01-01',
+      notes: { '1dddbfad': { path: a, noteContentHash: 'old', chunkIds: [chunkId] } },
+    }));
+    await adapter.write('mock/chunks/' + chunkId + '.json', JSON.stringify({
+      chunkId, dimensions: 3072, notePath: a, content: 'stale section', vector: Array(3072).fill(1),
+    }));
+  }
+  const initial = legacy ? snapshot() : undefined;
   const api = {
     settings: { autoEmbed: true, excludedFolders: [] as string[] },
     isConfigured: () => true, getProviderInfo: () => provider,
+    searchSimilar: vi.fn(async () => [
+      { noteId: 'out', notePath: 'Notes-old/other.md', title: 'Other', similarity: 1 },
+      { noteId: 'in', notePath: b, title: 'B', similarity: 0.9 },
+    ]),
     embedQuery: vi.fn(async (text: string) => [text.length, 0]),
   };
   const contents = new Map<string, string>([[a, 'alpha'], [b, 'beta']]);
@@ -62,7 +79,7 @@ async function fixture() {
   const service = plugin.chunkEmbeddingService!;
   const repo = new ChunkEmbeddingRepository(plugin);
   const emit = (name: string, path: string, old?: string) => handlers.get(name)?.(files.get(path)!, old);
-  return { plugin, api, provider, contents, files, adapter, snapshot, service, repo, emit, ready: () => ready() };
+  return { plugin, api, provider, contents, files, adapter, snapshot, initial, service, repo, emit, ready: () => ready() };
 }
 
 it('ignores startup creates, then debounces create and modify independently per path', async () => {
@@ -303,4 +320,36 @@ it('rechecks automatic permission between sections and when queued work starts',
   expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
   expect(api.embedQuery).toHaveBeenCalledOnce();
   expect(snapshot()).toEqual(before);
+});
+
+it('keeps legacy 3072-dimension chat usable via note search without reading or rewriting old vectors', async () => {
+  const { plugin, api, emit, ready, snapshot, initial, adapter } = await fixture(true);
+  const read = vi.spyOn(adapter, 'read');
+  const result = { success: true, text: 'answer', model: 'offline', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+  const generate = vi.spyOn(plugin.aiService, 'generateText').mockResolvedValue(result);
+  const stream = vi.spyOn(plugin.aiService, 'streamText').mockResolvedValue(result);
+  emit('create', a);
+  ready();
+  expect(api.searchSimilar).not.toHaveBeenCalled();
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  const chat = plugin['chatService'];
+  const first = await chat.sendMessage('first');
+  const second = await chat.sendMessageStreaming('second', vi.fn());
+  expect(api.searchSimilar.mock.calls).toEqual(['first', 'second'].map(query => [
+    query, { limit: 20, threshold: 0.3 },
+  ]));
+  for (const message of [first, second]) {
+    expect(message.sources).toEqual([{ notePath: b, title: 'B', similarity: 0.9 }]);
+  }
+  for (const messages of [generate.mock.calls[0][0], stream.mock.calls[0][0]]) {
+    expect(messages[1].content).toContain('beta');
+    expect(messages[1].content).not.toContain('stale section');
+  }
+  expect(api.embedQuery).not.toHaveBeenCalled();
+  expect(read.mock.calls.filter(([path]) => path.startsWith('mock/chunks/'))).toEqual([
+    ['mock/chunks/index.json'], ['mock/chunks/index.json'],
+  ]);
+  expect(snapshot()).toEqual(initial);
+  expect(plugin.settings.retrieval.chunkSearch).toBe(true);
+  plugin.onunload();
 });

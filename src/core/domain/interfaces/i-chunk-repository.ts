@@ -6,7 +6,7 @@ export interface IChunkRepository {
   saveBatch(chunks: ChunkEmbedding[]): Promise<void>;
   findByChunkId(chunkId: string): Promise<ChunkEmbedding | null>;
   findByNoteId(noteId: string): Promise<ChunkEmbedding[]>;
-  findAll(): Promise<ChunkEmbedding[]>;
+  findAll(includePath?: (path: string) => boolean): Promise<ChunkEmbedding[]>;
   delete(chunkId: string): Promise<void>;
   deleteByNoteId(noteId: string): Promise<void>;
   getIndex(): Promise<ChunkIndex>;

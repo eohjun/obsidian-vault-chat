@@ -215,18 +215,12 @@ export class ChatService {
   ): Promise<{ sources: SourceNote[]; noteContents: NoteContent[] }> {
     const queryVector = await this.embeddingGateway!.embedText(query);
 
-    // Build exclude list: all folders EXCEPT targetFolder
-    const allFolders = (this.vaultReader as any).getAllFolders?.() ?? [];
-    const excludeFolders = allFolders.filter(
-      (folder: string) => !folder.startsWith(this.settings.retrieval.targetFolder)
-    );
-
     const hybridEnabled = this.settings.retrieval.hybridSearch ?? false;
 
     const chunkResults = await this.chunkSearchService!.search(queryVector, {
       limit: this.settings.retrieval.topKChunks ?? 15,
       threshold: this.settings.retrieval.similarityThreshold,
-      excludeFolders,
+      targetFolder: this.settings.retrieval.targetFolder,
       hybridSearch: hybridEnabled,
       hybridAlpha: this.settings.retrieval.hybridAlpha,
       queryText: hybridEnabled ? query : undefined,
@@ -236,8 +230,12 @@ export class ChatService {
     const sources: SourceNote[] = [];
     const noteContents: NoteContent[] = [];
 
+    const notes = new Map<string, string | null>();
     for (const result of chunkResults) {
-      const fullContent = await this.vaultReader.readNote(result.notePath);
+      if (!notes.has(result.notePath)) {
+        notes.set(result.notePath, await this.vaultReader.readNote(result.notePath));
+      }
+      const fullContent = notes.get(result.notePath);
       if (fullContent) {
         const sectionContent = extractSectionContent(
           fullContent,

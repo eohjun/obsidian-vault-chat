@@ -62,17 +62,24 @@ export class ChunkEmbeddingRepository implements IChunkRepository {
     return results;
   }
 
-  async findAll(): Promise<ChunkEmbedding[]> {
+  async findAll(includePath?: (path: string) => boolean): Promise<ChunkEmbedding[]> {
     const index = await this.getIndex();
-    const results: ChunkEmbedding[] = [];
-
+    const ids: string[] = [];
     for (const entry of Object.values(index.notes)) {
-      for (const chunkId of entry.chunkIds) {
-        const chunk = await this.findByChunkId(chunkId);
+      if (!includePath || includePath(entry.path)) ids.push(...entry.chunkIds);
+    }
+
+    // Limit concurrent adapter reads and preserve index order for tied scores.
+    const results: ChunkEmbedding[] = [];
+    const batchSize = 8;
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const batch = await Promise.all(
+        ids.slice(i, i + batchSize).map(id => this.findByChunkId(id))
+      );
+      for (const chunk of batch) {
         if (chunk) results.push(chunk);
       }
     }
-
     return results;
   }
 

@@ -1,4 +1,3 @@
-import type { ChunkEmbedding } from '../../domain/entities/chunk-embedding';
 import type { IChunkRepository } from '../../domain/interfaces/i-chunk-repository';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
 
@@ -15,6 +14,7 @@ export interface ChunkSearchResult {
 export interface ChunkSearchOptions {
   limit: number;
   threshold: number;
+  targetFolder?: string;
   excludeFolders?: string[];
   /** Enable hybrid search (vector + BM25). Requires chunks to have content field. */
   hybridSearch?: boolean;
@@ -31,14 +31,14 @@ export class ChunkSearchService {
     queryVector: number[],
     options: ChunkSearchOptions
   ): Promise<ChunkSearchResult[]> {
-    const allChunks = await this.chunkRepository.findAll();
+    const includePath = (path: string) =>
+      (options.targetFolder === undefined || path.startsWith(options.targetFolder + '/')) &&
+      !options.excludeFolders?.some(folder => path.startsWith(folder + '/'));
+    const allChunks = await this.chunkRepository.findAll(includePath);
 
-    // Filter excluded folders
-    const chunks = allChunks.filter(
-      (chunk) =>
-        !options.excludeFolders?.some((folder) =>
-          chunk.notePath.startsWith(folder + '/')
-        )
+    // Stale files may disagree with the index. BM25 must not revive incompatible vectors.
+    const chunks = allChunks.filter(chunk =>
+      includePath(chunk.notePath) && chunk.vector.length === queryVector.length
     );
 
     // Compute vector similarities

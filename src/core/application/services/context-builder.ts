@@ -27,7 +27,7 @@ Describe retrieval only from the search report. Partial means only an excerpt wa
 If evidence is insufficient, say what could not be verified. Never infer that something is absent from the vault from missing search results.`;
 
 export class ContextBuilder {
-  constructor(private readonly contextWindowTokens: number) {}
+  constructor(private readonly contextWindowTokens: number, private readonly maxChunkTokens = 1500) {}
 
   build(
     query: string,
@@ -78,7 +78,8 @@ export class ContextBuilder {
       for (const note of group) {
         const heading = note.sectionHeading ? '#### ' + note.sectionHeading + '\n' : '';
         const overhead = estimateTokens((sections.length ? '\n\n' : header + footer) + heading);
-        const available = remaining - overhead;
+        const available = note.reference?.via === 'chunk' && !note.sectionHeading
+          ? Math.min(remaining - overhead, this.maxChunkTokens) : remaining - overhead;
         let content = note.content;
         const partial = estimateTokens(content) > available;
         if (partial) {

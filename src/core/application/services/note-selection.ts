@@ -115,11 +115,19 @@ export async function selectCandidates(
   if (!subjects.length) return vectors.slice(0, limit);
   const pinned = new Map<string, Candidate>();
   for (const { candidate } of subjects) {
-    if (!pinned.has(candidate.notePath)) pinned.set(candidate.notePath, { ...candidate, subject: true });
+    const path = candidate.notePath;
+    if (pinned.has(path)) continue;
+    // Promote one matching chunk into the reserved slot. Other sections still compete for space.
+    const evidence = vectors.find(v => v.notePath === path && v.via === 'chunk') ?? candidate;
+    pinned.set(path, { ...evidence, title: candidate.title, subject: true });
   }
   const others = hits.map(h => h.candidate).filter(c => !pinned.has(c.notePath));
   const byPath = new Map(others.map(hit => [hit.notePath, hit]));
-  const ranked = vectors.filter(v => !pinned.has(v.notePath)).map(candidate => ({
+  const remaining = vectors.filter(v => {
+    const subject = pinned.get(v.notePath);
+    return !subject || (v.via === 'chunk' && v.sectionHeading !== subject.sectionHeading);
+  });
+  const ranked = remaining.map(candidate => ({
     candidate, score: alpha * candidate.similarity + (1 - alpha) * (byPath.get(candidate.notePath)?.similarity ?? 0),
   }));
   const indexed = new Set(vectors.map(v => v.notePath));

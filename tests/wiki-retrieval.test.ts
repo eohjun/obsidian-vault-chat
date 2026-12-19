@@ -473,7 +473,75 @@ it.each(['links', 'frontmatterLinks', 'embeds'])('ranks late %s targets after de
   expect(cachedRead.mock.calls.map(([file]) => file.path)).toEqual([duet, late, extra]);
 });
 
-it.each([true, false])('uses one complete note when a stale and current section both hit, stale first %s', async staleFirst => {
+async function sectionFixture(headings: string[]) {
+  const f = await fixture('chunks');
+  const ids = headings.map((sectionHeading, i) => {
+    const id = 'd' + i;
+    f.storage.set('mock/chunks/' + id + '.json', JSON.stringify({
+      chunkId: id, notePath: duet, noteTitle: f.files.get(duet)!.basename, sectionHeading,
+      content: 'OLD VECTOR BODY', vector: [1, 0], dimensions: 2,
+    }));
+    return id;
+  });
+  f.storage.set('mock/chunks/index.json', JSON.stringify({
+    version: '1.1.0', ...provider, totalChunks: ids.length, notes: { d: { path: duet, chunkIds: ids } },
+  }));
+  f.getFileCache.mockImplementation(file => ({
+    frontmatter: file.path === duet ? { aliases: ['Duo'] } : {}, links: [],
+  }));
+  f.texts.set(duet, '## 시작\nLARGE PREFIX ' + 'x'.repeat(20000) + '\n## 협업\nCURRENT RESULT\n## 조건\nSECOND RESULT');
+  f.plugin.settings.retrieval.topKChunks = headings.length;
+  return f;
+}
+
+it.each([
+  [false, 'Duet의 협업'], [true, 'Duet의 협업'], [true, 'Duo의 협업'],
+] as const)('keeps the late matched section in a single slot with hybrid %s for %s', async (hybrid, query) => {
+  const { chat, calls, api, cachedRead, plugin } = await sectionFixture(['협업']);
+  plugin.settings.retrieval.hybridSearch = hybrid;
+  vi.spyOn(costs, 'inputBudget').mockReturnValue(500);
+  const answer = await chat.sendMessageStreaming(query, vi.fn());
+  const context = calls[0][1].content;
+  expect(context.includes('CURRENT RESULT')).toBe(true);
+  expect(context).not.toMatch(/LARGE PREFIX|OLD VECTOR BODY|SECOND RESULT/);
+  expect(answer.sources.map(s => s.sectionHeading)).toEqual(['협업']);
+  const saved = await chat.loadSession(chat.getCurrentSession()!.id);
+  expect(displayed(saved!.messages)).toContain(duet + '#협업 · chunk · included');
+  expect(api.embedQuery).toHaveBeenCalledOnce();
+  expect(api.searchSimilar).not.toHaveBeenCalled();
+  expect(cachedRead).toHaveBeenCalledOnce();
+});
+
+it('preserves distinct matching sections once each for a pinned subject', async () => {
+  const { chat, calls, cachedRead } = await sectionFixture(['협업', '조건', '협업', 'Removed']);
+  const answer = await chat.sendMessage('Duet의 협업');
+  expect(answer.sources.map(s => s.sectionHeading)).toEqual(['협업', '조건']);
+  expect(calls[0][1].content.match(/CURRENT RESULT|SECOND RESULT/g)).toEqual(['CURRENT RESULT', 'SECOND RESULT']);
+  expect(calls[0][1].content).not.toContain('LARGE PREFIX');
+  expect(cachedRead).toHaveBeenCalledOnce();
+});
+
+it('uses a live section in the one slot left for a comparison when the first heading is stale', async () => {
+  const { chat, calls } = await sectionFixture(['Removed', '협업']);
+  await chat.sendMessage('Duet의 협업');
+  const reply = await chat.sendMessage('그 기능은 Nicknames에도 있어?');
+  expect(reply.sources.map(s => s.notePath)).toEqual([alias, duet]);
+  expect(reply.sources[1].sectionHeading).toBe('협업');
+  expect(calls[1][1].content).toContain('CURRENT RESULT');
+  expect(calls[1][1].content).not.toContain('LARGE PREFIX');
+});
+
+it('bounds a missing-section fallback and marks it partial without citing a stale heading', async () => {
+  const { chat, calls, plugin } = await sectionFixture(['Removed', 'Gone']);
+  plugin.settings.retrieval.maxChunkTokens = 200;
+  const answer = await chat.sendMessage('Duet의 협업');
+  expect(answer.search?.references).toEqual([{ path: duet, via: 'chunk', status: 'partial' }]);
+  expect(calls[0][1].content.length).toBeLessThan(1000);
+  expect(calls[0][1].content).toContain('LARGE PREFIX');
+  expect(displayed([answer])).toContain(duet + ' · chunk · partial');
+});
+
+it.each([true, false])('keeps only the current section when a stale section also hits, stale first %s', async staleFirst => {
   const { chat, calls, storage, cachedRead, plugin } = await fixture('chunks');
   plugin.settings.retrieval.hybridSearch = false;
   const index = JSON.parse(storage.get('mock/chunks/index.json')!);
@@ -486,7 +554,7 @@ it.each([true, false])('uses one complete note when a stale and current section 
   expect(cachedRead).toHaveBeenCalledOnce();
   expect(calls[0][1].content.match(/Distractor/g)).toHaveLength(1);
   expect(answer.sources).toHaveLength(1);
-  expect(answer.sources[0].sectionHeading).toBeUndefined();
+  expect(answer.sources[0].sectionHeading).toBe('Intro');
   expect(answer.search?.references).toHaveLength(1);
 });
 

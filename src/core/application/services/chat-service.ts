@@ -24,6 +24,7 @@ export interface ChatServiceConfig {
     targetFolder: string;
     chunkSearch?: boolean;
     topKChunks?: number;
+    maxChunkTokens?: number;
     hybridSearch?: boolean;
     hybridAlpha?: number;
     rerank?: boolean;
@@ -126,7 +127,7 @@ export class ChatService {
       }
     }
 
-    const notes = await this.readCandidates(candidates, allowed, report, terms);
+    const notes = await this.readCandidates(candidates, vectors, allowed, report, terms);
     // Score only the selected, freshly read excerpts. Never read the vault for BM25.
     if (report.hybrid && report.method === 'notes' && terms.length && notes.length > 1) {
       const alpha = settings.hybridAlpha ?? 0.7;
@@ -156,7 +157,7 @@ export class ChatService {
 
     const provider = this.settings.ai.provider;
     const model = this.settings.ai.models[provider];
-    const builder = new ContextBuilder(inputBudget(provider, model));
+    const builder = new ContextBuilder(inputBudget(provider, model), settings.maxChunkTokens);
     const { messages } = builder.build(query, notes, topic ? [topic] : [], turns, report);
     ensureScope();
     const response = onToken
@@ -231,41 +232,46 @@ export class ChatService {
   }
 
   private async readCandidates(
-    candidates: Candidate[], allowed: (path: string) => boolean, report: SearchReport, terms: string[]
+    candidates: Candidate[], vectors: Candidate[], allowed: (path: string) => boolean, report: SearchReport, terms: string[]
   ): Promise<NoteContent[]> {
     const contents: NoteContent[] = [];
-    const cache = new Map<string, string | null>();
+    const seen = new Set<string>();
     const read = async (candidate: Candidate) => {
       const { notePath: path, title, similarity, via } = candidate;
-      let { sectionHeading } = candidate;
+      if (seen.has(path) || !allowed(path)) return;
+      seen.add(path);
+      const body = await this.vaultReader.readNote(path).catch(() => null);
       if (!allowed(path)) return;
-      if (!cache.has(path)) {
-        const text = await this.vaultReader.readNote(path).catch(() => null);
-        cache.set(path, text);
-      }
-      const body = cache.get(path);
-      if (!allowed(path)) return;
-      const reference: Reference = { path, sectionHeading, via, status: 'omitted' };
       if (!body?.trim()) {
-        report.references.push({ ...reference, status: 'unreadable' });
+        report.references.push({ path, sectionHeading: candidate.sectionHeading, via, status: 'unreadable' });
         return;
       }
-      if (contents.some(n => n.path === path && !n.sectionHeading)) return;
-      const section = sectionHeading ? extractSectionContent(body, sectionHeading) : null;
-      if (sectionHeading && !section) {
-        // The full current note supersedes every previously selected section of this file.
-        for (let i = contents.length - 1; i >= 0; i--) {
-          if (contents[i].path === path) contents.splice(i, 1);
+      const add = (content: string, score: number, sectionHeading?: string) => {
+        const reference: Reference = { path, sectionHeading, via, status: 'omitted' };
+        report.references.push(reference);
+        contents.push({ path, title, similarity: score, sectionHeading, content, reference });
+      };
+      if (via === 'chunk') {
+        // Fill only this path's selected slots, skipping stale or repeated headings
+        // before falling back to a single excerpt of the current note.
+        const slots = candidates.filter(c => c.notePath === path).length;
+        const headings = new Set<string>();
+        let found = 0;
+        for (const hit of vectors) {
+          const heading = hit.sectionHeading;
+          if (hit.notePath !== path || !heading || headings.has(heading)) continue;
+          headings.add(heading);
+          const section = extractSectionContent(body, heading);
+          if (!section) continue;
+          add(section, hit.similarity, heading);
+          if (++found === slots) break;
         }
-        report.references = report.references.filter(ref => ref.path !== path);
-        sectionHeading = undefined;
-        reference.sectionHeading = undefined;
+        if (found) return;
         if (!report.issues.includes('Using current note for missing section')) {
           report.issues.push('Using current note for missing section');
         }
       }
-      report.references.push(reference);
-      contents.push({ path, title, similarity, sectionHeading, content: section || body, reference });
+      add(body, similarity);
     };
     for (const candidate of candidates) await read(candidate);
 
@@ -275,7 +281,7 @@ export class ChatService {
       try {
         const links: { link: NoteFile; matches: number }[] = [];
         for await (const link of this.vaultReader.linkedNotes(root.path, allowed)) {
-          if (!allowed(link.path) || cache.has(link.path)) continue;
+          if (!allowed(link.path) || seen.has(link.path)) continue;
           const name = link.basename.normalize('NFC').toLowerCase();
           const matches = terms.filter(term => name.includes(term)).length;
           if (links.length === 2 && matches <= links[1].matches) continue;

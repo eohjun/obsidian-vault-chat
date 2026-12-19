@@ -102,21 +102,25 @@ async function indexExperiments(markdown: string, both = false) {
   const stored = await f.repo.findAll(f.provider);
   expect(stored.map(c => c.sectionIndex)).toEqual([0, 1]);
   expect(stored.map(c => c.vector)).toEqual([both ? [1, 0] : [0, 1], [1, 0]]);
-  f.api.embedQuery.mockClear();
   const generate = vi.spyOn(f.plugin.aiService, 'generateText').mockResolvedValue({
     success: true, text: 'answer', model: 'offline', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
   });
   const chat = f.plugin['chatService'];
-  const ask = async (current = markdown) => {
+  f.api.embedQuery.mockResolvedValue([1, 0]);
+  const ask = async (current = markdown, question = query) => {
     f.contents.set(path, current);
-    const reply = await chat.sendMessage(query);
-    expect(f.api.embedQuery.mock.calls).toEqual([[query]]);
+    f.api.embedQuery.mockClear();
+    generate.mockClear();
+    const reply = await chat.sendMessage(question);
+    expect(f.api.embedQuery).toHaveBeenCalledOnce();
+    expect(f.api.embedQuery.mock.calls[0][0]).toContain(question);
+    expect(generate).toHaveBeenCalledOnce();
     expect(f.api.searchSimilar).not.toHaveBeenCalled();
     expect(reply.search?.method).toBe('chunks');
     expect(reply.search?.vectorCandidates).toBe(both ? 2 : 1);
     return { reply, prompt: generate.mock.calls[0][0].map(m => m.content).join('\n') };
   };
-  return { ask, path, chat };
+  return { ask, path, chat, plugin: f.plugin, files: f.files };
 }
 
 it.each([
@@ -145,14 +149,92 @@ it.each([
   ['removed', '## 실험\n' + first],
   ['duplicated', '## 실험\n' + last + '\n## 실험\n' + last],
   ['edited and moved', '## 실험\nCHANGED ' + last + '\n## 실험\n' + first],
-])('omits the unresolved repeated heading when the indexed passage was %s', async (kind, current) => {
+])('omits the unresolved repeated heading for vector-only matches when the passage was %s', async (kind, current) => {
   const { ask, path, chat } = await indexExperiments(repeated);
-  const { reply, prompt } = await ask(current);
+  const { reply, prompt } = await ask(current, '장비');
   expect(reply.sources).toEqual([]);
   expect(prompt).not.toMatch(/WRONG_FIRST|LIVE_ANSWER|CHANGED/);
   expect(prompt).toContain('Ambiguous section');
   const saved = await chat.loadSession(chat.getCurrentSession()!.id);
   expect(saved!.messages[1].search?.references).toMatchObject([{ path, status: 'omitted' }]);
+});
+
+it.each(['title', 'alias'] as const)('recovers the fresh note once through its %s after both sections change', async via => {
+  const { ask, path, chat, plugin, files } = await indexExperiments(repeated, true);
+  plugin.settings.retrieval.rerank = true;
+  const outside = 'Notes-old/Duet.md';
+  files.set(outside, Object.assign(new TFile(), { path: outside, basename: 'Duet', extension: 'md' }));
+  Object.assign(plugin.app, { metadataCache: {
+    getFileCache: (file: TFile) => file.path === path
+      ? { frontmatter: { aliases: ['Duo'], keywords: ['Duo', '장비'] } } : {},
+  } });
+  const read = vi.spyOn(plugin.app.vault, 'cachedRead');
+  const updated = '---\nmeta: PRIVATE_META\n---\n## 실험\nCURRENT_FIRST\n## 실험\nCURRENT_LAST';
+  const { reply, prompt } = await ask(updated, via === 'title' ? query : 'Duo의 장비');
+  expect(read.mock.calls.map(([file]) => file.path)).toEqual([path]);
+  expect(prompt.match(/CURRENT_FIRST|CURRENT_LAST/g)).toEqual(['CURRENT_FIRST', 'CURRENT_LAST']);
+  expect(prompt).toContain('Do not identify a specific section');
+  expect(prompt).not.toMatch(/WRONG_FIRST|LIVE_ANSWER|PRIVATE_META|Notes-old|#### 실험/);
+  expect(reply.sources.map(s => [s.notePath, s.sectionHeading])).toEqual([[path, undefined]]);
+  const saved = await chat.loadSession(chat.getCurrentSession()!.id);
+  expect(saved!.messages[1].search?.references).toEqual([
+    { path, via: 'chunk', sectionHeading: '실험', status: 'omitted' },
+    { path, via: 'chunk', sectionHeading: '실험', status: 'omitted' },
+    { path, via, status: 'included' },
+  ]);
+  plugin.settings.retrieval.maxChunkTokens = 200;
+  const follow = await ask(updated + 'x'.repeat(9000) + 'BEYOND_LIMIT', '그 기능은?');
+  expect(follow.reply.search?.followUp).toBe(true);
+  expect(follow.reply.search?.references.slice(-1)).toEqual([{ path, via, status: 'partial' }]);
+  expect(follow.prompt).toContain('CURRENT_FIRST');
+  expect(follow.prompt).not.toContain('BEYOND_LIMIT');
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('does not recover an ambiguous note by keyword or when hybrid search is off', async () => {
+  const { ask, plugin, path } = await indexExperiments(repeated);
+  Object.assign(plugin.app, { metadataCache: {
+    getFileCache: (file: TFile) => file.path === path ? { frontmatter: { keywords: ['gear'] } } : {},
+  } });
+  const current = repeated.replace('LIVE_ANSWER', 'EDITED');
+  expect((await ask(current, 'gear')).reply.sources).toEqual([]);
+  plugin.settings.retrieval.hybridSearch = false;
+  expect((await ask(current)).reply.sources).toEqual([]);
+});
+
+it('keeps a valid sibling instead of adding a title fallback for an ambiguous section', async () => {
+  const { ask } = await indexExperiments(repeated, true);
+  const { reply, prompt } = await ask(repeated.replace('WRONG_FIRST', 'EDITED'));
+  expect(reply.sources.map(s => s.sectionHeading)).toEqual(['실험']);
+  expect(prompt).toContain('LIVE_ANSWER');
+  expect(prompt).not.toContain('EDITED');
+});
+
+it('uses the normal context budget only while a whole-note chunk still has no H2', async () => {
+  const { plugin, service, repo, provider, contents, api } = await fixture();
+  contents.set(a, 'old input');
+  await service.updateNote(a, 'A');
+  expect((await repo.findAll(provider))[0].headingLevel).toBe(1);
+  api.embedQuery.mockClear();
+  const stream = vi.spyOn(plugin.aiService, 'streamText').mockResolvedValue({
+    success: true, text: 'answer', model: 'offline', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  });
+  const chat = plugin['chatService'];
+  const text = '# A\n' + 'x'.repeat(12000) + '\nEND_ANSWER';
+  contents.set(a, '---\nmeta: PRIVATE_META\n---\n' + text);
+  const live = await chat.sendMessageStreaming('A의 장비', vi.fn());
+  expect(live.search?.issues).toEqual([]);
+  expect(live.search?.references).toEqual([{ path: a, via: 'chunk', status: 'included' }]);
+  expect(live.sources[0].sectionHeading).toBeUndefined();
+  const prompt = stream.mock.calls[0][0].map(m => m.content).join('\n');
+  expect(prompt.includes('END_ANSWER')).toBe(true);
+  expect(prompt).not.toMatch(/PRIVATE_META|old input|#### A|missing section/);
+  contents.set(a, '## New section\n' + text);
+  const changed = await chat.sendMessageStreaming('A의 장비', vi.fn());
+  expect(changed.search?.issues).toContain('Using current note for missing section');
+  expect(changed.search?.references[0].status).toBe('partial');
+  expect(stream.mock.calls[1][0][1].content).not.toContain('END_ANSWER');
+  expect(api.embedQuery).toHaveBeenCalledTimes(2);
 });
 
 it('retains both distinct hits under a repeated heading without duplicating either one', async () => {

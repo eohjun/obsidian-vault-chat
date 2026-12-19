@@ -4,6 +4,7 @@ import type { ChunkSearchResult } from './chunk-search-service';
 
 export interface Candidate extends SourceNote {
   chunk?: ChunkSearchResult;
+  nameMatch?: { via: 'title' | 'alias'; similarity: number };
   via: MatchKind;
   subject?: boolean;
 }
@@ -81,11 +82,17 @@ function match(note: NoteMetadata, { terms, targets }: QueryHints) {
       const hit = overlap(alias, 'alias');
       if (hit.count > field.count || (hit.count === field.count && hit.whole && !field.whole)) field = hit;
     }
+  }
+  // Retain the name evidence even when keywords score higher or a chunk takes the slot.
+  const nameMatch = (explicit || field.count > 0) && field.via !== 'keyword'
+    ? { via: field.via, similarity: explicit ? 1 : field.count / terms.length } : undefined;
+  if (!explicit) {
     const keyword = overlap(note.keywords.join(' '), 'keyword');
     if (keyword.count > field.count) field = keyword;
     if (!field.count) return null;
   }
   const candidate: Candidate = {
+    nameMatch,
     notePath: note.path, title: note.basename, via: field.via,
     similarity: explicit ? 1 : field.count / terms.length,
   };
@@ -121,7 +128,7 @@ export async function selectCandidates(
     if (pinned.has(path)) continue;
     // Promote one matching chunk into the reserved slot. Other sections still compete for space.
     const evidence = vectors.find(v => v.notePath === path && v.via === 'chunk') ?? candidate;
-    pinned.set(path, { ...evidence, title: candidate.title, subject: true });
+    pinned.set(path, { ...evidence, nameMatch: candidate.nameMatch, title: candidate.title, subject: true });
   }
   const others = hits.map(h => h.candidate).filter(c => !pinned.has(c.notePath));
   const byPath = new Map(others.map(hit => [hit.notePath, hit]));
@@ -130,9 +137,13 @@ export async function selectCandidates(
     return !subject || (v.via === 'chunk' &&
       (v.sectionHeading !== subject.sectionHeading || v.chunk?.sectionIndex !== subject.chunk?.sectionIndex));
   });
-  const ranked = remaining.map(candidate => ({
-    candidate, score: alpha * candidate.similarity + (1 - alpha) * (byPath.get(candidate.notePath)?.similarity ?? 0),
-  }));
+  const ranked = remaining.map(candidate => {
+    const metadata = byPath.get(candidate.notePath);
+    return {
+      candidate: metadata?.nameMatch ? { ...candidate, nameMatch: metadata.nameMatch } : candidate,
+      score: alpha * candidate.similarity + (1 - alpha) * (metadata?.similarity ?? 0),
+    };
+  });
   const indexed = new Set(vectors.map(v => v.notePath));
   for (const candidate of others) {
     if (!indexed.has(candidate.notePath)) ranked.push({ candidate, score: (1 - alpha) * candidate.similarity });

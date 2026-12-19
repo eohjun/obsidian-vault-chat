@@ -11,6 +11,7 @@ export interface NoteContent {
   similarity: number;
   sectionHeading?: string;
   reference?: Reference;
+  sectionFallback?: 'missing' | 'ambiguous';
 }
 
 export interface ContextBuildResult {
@@ -39,6 +40,9 @@ export class ContextBuilder {
     const packed = this.buildChunkContext(noteContents, Math.floor(this.contextWindowTokens * 0.5));
     const instructions = [SYSTEM_PROMPT];
     if (report) {
+      if (noteContents.some(note => note.sectionFallback === 'ambiguous')) {
+        instructions.push('When a section is ambiguous, cite only [[Note Title]] for a separate title or alias excerpt. Do not identify a specific section.');
+      }
       if (report.references.some(ref => ref.occurrence)) {
         instructions.push('For repeated headings, cite [[Note Title]] and give the heading and occurrence outside the link.');
       }
@@ -82,7 +86,7 @@ export class ContextBuilder {
         const heading = note.sectionHeading
           ? '#### ' + sectionLabel(note.sectionHeading, note.reference?.occurrence) + '\n' : '';
         const overhead = estimateTokens((sections.length ? '\n\n' : header + footer) + heading);
-        const available = note.reference?.via === 'chunk' && !note.sectionHeading
+        const available = note.sectionFallback
           ? Math.min(remaining - overhead, this.maxChunkTokens) : remaining - overhead;
         let content = note.content;
         const partial = estimateTokens(content) > available;

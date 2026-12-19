@@ -135,7 +135,7 @@ function splitByHeading(text: string, level: number): HeadingSection[] {
   return sections;
 }
 
-function stripFrontmatter(markdown: string): string {
+export function stripFrontmatter(markdown: string): string {
   const match = markdown.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
   return match ? markdown.slice(match[0].length) : markdown;
 }
@@ -162,7 +162,8 @@ export function sectionLookup(markdown: string) {
     matches.push({ level, text: body.trim() });
     sections.set(heading, matches);
   }
-  for (const section of splitByHeading(stripFrontmatter(markdown), 2)) {
+  const body = stripFrontmatter(markdown);
+  for (const section of splitByHeading(body, 2)) {
     const heading = section.heading.replace(/^#+\s*/, '').trim();
     add(heading, 2, section.body);
     if (heading !== '상세 설명') continue;
@@ -172,6 +173,8 @@ export function sectionLookup(markdown: string) {
   }
 
   return (heading: string, identity?: SectionIdentity) => {
+    // chunkNote uses the file title as a placeholder when there are no H2 sections.
+    if (identity?.headingLevel === 1 && !sections.size) return { wholeNote: true, text: body.trim() };
     const matches = (sections.get(heading) ?? []).filter(s =>
       !identity?.headingLevel || s.level === identity.headingLevel);
     if (!matches.length) return null;

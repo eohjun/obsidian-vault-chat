@@ -14,7 +14,7 @@ import { ChunkSearchService } from './chunk-search-service';
 import { inSearchFolder, searchFolder } from '../../domain/utils/search-path';
 import { Candidate, previousTopic, queryHints, selectCandidates } from './note-selection';
 import { buildBM25Index, scoreAllBM25 } from '../../domain/utils/bm25';
-import { sectionLookup } from './note-chunker';
+import { sectionLookup, stripFrontmatter } from './note-chunker';
 
 export interface ChatServiceConfig {
   ai: { provider: string; models: Record<string, string> };
@@ -141,7 +141,8 @@ export class ChatService {
     }
     ensureScope();
     // Rerank only on the existing opt-in chunk path. Keep direct matches first.
-    if (settings.rerank && report.method === 'chunks' && vectors.length > 1 && notes.length > 1) {
+    if (settings.rerank && report.method === 'chunks' && vectors.length > 1 &&
+        notes.filter(n => n.sectionFallback !== 'ambiguous').length > 1) {
       report.reranked = true;
       const order = await this.rerankService.rerank(searchText, notes.map((note, index) => ({
         index, title: note.title, sectionHeading: note.sectionHeading ?? '', content: note.content,
@@ -243,13 +244,19 @@ export class ChatService {
       const body = await this.vaultReader.readNote(path).catch(() => null);
       if (!allowed(path)) return;
       if (!body?.trim()) {
-        report.references.push({ path, sectionHeading: candidate.sectionHeading, via, status: 'unreadable' });
+        const sectionHeading = candidate.chunk?.headingLevel === 1 ? undefined : candidate.sectionHeading;
+        report.references.push({ path, sectionHeading, via, status: 'unreadable' });
         return;
       }
-      const add = (content: string, score: number, sectionHeading?: string, occurrence?: number) => {
-        const reference: Reference = { path, sectionHeading, occurrence, via, status: 'omitted' };
+      const add = (
+        content: string, score: number, source: Pick<Reference, 'via' | 'sectionHeading' | 'occurrence'>,
+        sectionFallback?: NoteContent['sectionFallback']
+      ) => {
+        const reference: Reference = { path, ...source, status: content ? 'omitted' : 'unreadable' };
         report.references.push(reference);
-        contents.push({ path, title, similarity: score, sectionHeading, content, reference });
+        if (content) contents.push({
+          path, title, similarity: score, sectionHeading: source.sectionHeading, content, reference, sectionFallback,
+        });
       };
       if (via === 'chunk') {
         // Fill only this path's selected slots with distinct live passages.
@@ -268,24 +275,32 @@ export class ChatService {
             if (!report.issues.includes(issue)) report.issues.push(issue);
             continue;
           }
+          if (section?.wholeNote) return add(section.text, hit.similarity, { via });
           if (!section?.text) continue;
           const key = heading + '\0' + (section.occurrence ?? 0);
           if (passages.has(key)) continue;
           passages.add(key);
-          add(section.text, hit.similarity, heading, section.occurrence);
+          add(section.text, hit.similarity, { via, sectionHeading: heading, occurrence: section.occurrence });
           if (passages.size === slots) break;
         }
-        if (passages.size || ambiguous) return;
+        if (passages.size) return;
+        if (ambiguous) {
+          // A named subject supports a note excerpt, never an inferred section citation.
+          const name = candidate.nameMatch;
+          if (name) add(stripFrontmatter(body).trim(), name.similarity, { via: name.via }, 'ambiguous');
+          return;
+        }
         if (!report.issues.includes('Using current note for missing section')) {
           report.issues.push('Using current note for missing section');
         }
+        return add(body, similarity, { via }, 'missing');
       }
-      add(body, similarity);
+      add(body, similarity, { via });
     };
     for (const candidate of candidates) await read(candidate);
 
     // One hop from the best readable match. Never fetch bodies to discover links.
-    const root = contents[0];
+    const root = contents.find(n => n.sectionFallback !== 'ambiguous');
     if (report.hybrid && root && this.vaultReader.linkedNotes) {
       try {
         const links: { link: NoteFile; matches: number }[] = [];
